@@ -2,7 +2,7 @@
 # and enable template updates in generated projects
 
 _commit: 7813f9bcee1aa7411646ed22d2778549734f99fe
-_src_path: gh:stateful-y/python-package-copier
+_src_path: gh:stateful-y/stateful-y-devkit
 author_email: gtauzin@stateful-y.io
 author_name: Guillaume Tauzin
 code_owner: '@gtauzin'

@@ -150,6 +150,8 @@ llm-instructions/
 # under ".claude/" would never be reached.
 .claude/*
 !.claude/skills/
+# Shared settings: they offer the stateful-y skills plugin.
+!.claude/settings.json
 
 # openspec installs its own skills. They are tool state that openspec rewrites,
 # not project content, so they are never tracked -- even though the rule above

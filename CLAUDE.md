@@ -10,7 +10,7 @@ merge to lose. Rewrite it freely. What follows is a starting point, not a contra
 
 ## Project overview
 
-A Python package generated from [python-package-copier](https://github.com/stateful-y/python-package-copier).
+A Python package generated from [stateful-y-devkit](https://github.com/stateful-y/stateful-y-devkit).
 Source lives in `src/kedro_dagster/`, tests in `tests/`.
 
 ## Critical workflows

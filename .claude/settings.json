@@ -1,0 +1,8 @@
+{
+  "extraKnownMarketplaces": {
+    "stateful-y": {
+      "source": { "source": "github", "repo": "stateful-y/stateful-y-devkit" }
+    }
+  },
+  "enabledPlugins": { "stateful-y@stateful-y": true }
+}
