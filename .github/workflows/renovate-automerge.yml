@@ -66,7 +66,7 @@ jobs:
       # is mergeable the moment it is approved, GitHub refuses to arm auto-merge
       # ("Pull request is in clean/unstable status"), and `gh pr merge --auto` falls
       # back to merging on the spot, before CI has run. That is how yohou and
-      # python-package-copier merged uv bumps 13 seconds after Renovate opened them,
+      # stateful-y-devkit merged uv bumps 13 seconds after Renovate opened them,
       # once the org ruleset stopped covering them; the concurrent runs then collided
       # ("Merge already in progress") and stranded the next PRs half-handled. So
       # nothing is approved or merged unless the base branch requires a status check,

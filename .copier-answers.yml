@@ -1,7 +1,7 @@
 # This file is used by Copier to track the template version
 # and enable template updates in generated projects
 
-_commit: 7813f9bcee1aa7411646ed22d2778549734f99fe
+_commit: ad2b637adfc6c493ec8c6834b9f6fc7f281b3fd0
 _src_path: gh:stateful-y/stateful-y-devkit
 author_email: gtauzin@stateful-y.io
 author_name: Guillaume Tauzin
