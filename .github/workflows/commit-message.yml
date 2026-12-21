@@ -35,6 +35,7 @@ jobs:
         if: ${{ github.event.pull_request.commits == 1 }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           # The PR head itself, not the merge commit checkout/@v7 defaults to -- the
           # merge commit's message is GitHub's, not the contributor's.
           ref: ${{ github.event.pull_request.head.sha }}

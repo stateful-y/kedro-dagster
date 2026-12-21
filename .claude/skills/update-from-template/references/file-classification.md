@@ -97,6 +97,8 @@ Files commonly customized by project owners but that also receive meaningful tem
 README.md
 CHANGELOG.md
 pyproject.toml
+.claude/settings.json              # enables the stateful-y skills plugin; a project may
+                                   # add its own shared settings beside it
 mkdocs.yml
 noxfile.py
 justfile
