@@ -147,7 +147,7 @@ class TestNodeTranslatorOps:
 
         op = node_translator.create_op(no_out_node)
         out_keys = list(op.outs.keys())
-        assert len(out_keys) == 1 and out_keys[0].endswith("_after_pipeline_run_hook_input")
+        assert out_keys == []
 
 
 class TestNodeTranslatorMultiIO:
@@ -202,7 +202,7 @@ class TestNodeTranslatorMultiIO:
             op = node_translator.create_op(node_multi_inputs)
             assert isinstance(op, dg.OpDefinition)
             assert set(op.ins.keys()) == {"a_cleaned", "b_cleaned"}
-            assert set(op.outs.keys()) == {"sum", "add_ab_after_pipeline_run_hook_input"}
+            assert set(op.outs.keys()) == {"sum"}
 
         elif node_multi_outputs is not None:
             op = node_translator.create_op(node_multi_outputs)
@@ -210,10 +210,10 @@ class TestNodeTranslatorMultiIO:
 
             if node_multi_outputs.name == "split":
                 expected_ins = {"input_numbers"}
-                expected_outs = {"even_numbers", "odd_numbers", "split_after_pipeline_run_hook_input"}
+                expected_outs = {"even_numbers", "odd_numbers"}
             elif node_multi_outputs.name == "fanout":
                 expected_ins = {"input_value"}
-                expected_outs = {"value_copy", "value_double", "fanout_after_pipeline_run_hook_input"}
+                expected_outs = {"value_copy", "value_double"}
             else:
                 pytest.fail(f"Unexpected multi-output node name: {node_multi_outputs.name}")
 

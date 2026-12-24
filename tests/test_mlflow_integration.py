@@ -18,6 +18,16 @@ def dummy_func(x):
     return x * 2
 
 
+@pytest.fixture(autouse=True)
+def _skip_pipeline_hooks_check(mocker):
+    """Skip the pipeline hooks check of node ops.
+
+    These tests call node ops directly with `dg.build_op_context`, outside a
+    Dagster run, so no executor fires the pipeline hooks.
+    """
+    mocker.patch("kedro_dagster.nodes._check_pipeline_hooks_ran")
+
+
 @pytest.fixture
 def simple_pipeline():
     """Create a simple pipeline for testing."""
@@ -127,7 +137,7 @@ class TestMlflowExecution:
         simple_catalog.save("input_data", 5)
         result = op_def(context, input_data=5)
 
-        assert result[0] == 10
+        assert result == 10
 
     def test_with_no_active_run(self, simple_pipeline, simple_catalog, mocker):
         """Test that op executes correctly when MLflow resource exists but no active run."""
@@ -160,7 +170,7 @@ class TestMlflowExecution:
         simple_catalog.save("input_data", 7)
         result = op_def(context, input_data=7)
 
-        assert result[0] == 14
+        assert result == 14
 
     def test_with_active_run(self, simple_pipeline, simple_catalog, mocker):
         """Test that op captures MLflow metadata when an active run exists."""
@@ -205,7 +215,7 @@ class TestMlflowExecution:
         simple_catalog.save("input_data", 3)
         result = op_def(context, input_data=3)
 
-        assert result[0] == 6
+        assert result == 6
 
         assert context.instance.add_run_tags.called
         call_args = context.instance.add_run_tags.call_args
@@ -265,7 +275,7 @@ class TestMlflowMetadata:
         simple_catalog.save("input_data", 4)
         result = op_def(context, input_data=4)
 
-        assert result[0] == 8
+        assert result == 8
 
         assert len(logged_events) > 0
         materialization = logged_events[0]

@@ -54,7 +54,9 @@ class DagsterCodeLocation:
     named_schedules : dict[str, ScheduleDefinition]
         Dictionary of named Dagster schedules.
     named_sensors : dict[str, SensorDefinition]
-        Dictionary of named Dagster sensors.
+        Always empty. kedro-dagster creates no sensor. The field is kept so
+        that ``definitions.py`` files that pass it to ``dg.Definitions``
+        keep working.
     named_loggers : dict[str, LoggerDefinition]
         Dictionary of named Dagster loggers.
 
@@ -298,8 +300,6 @@ class KedroProjectTranslator:
         self.schedule_creator = ScheduleCreator(dagster_config=dagster_config, named_jobs=named_jobs)
         named_schedules = self.schedule_creator.create_schedules()
 
-        named_sensors = kedro_run_translator._translate_on_pipeline_error_hook(named_jobs=named_jobs)
-
         LOGGER.info("Kedro project successfully translated into Dagster.")
 
         return DagsterCodeLocation(
@@ -308,6 +308,6 @@ class KedroProjectTranslator:
             named_jobs=named_jobs,
             named_executors=named_executors,
             named_schedules=named_schedules,
-            named_sensors=named_sensors,
+            named_sensors={},
             named_loggers=named_loggers,
         )

@@ -21,6 +21,7 @@ from kedro.pipeline import Pipeline
 from pydantic import BaseModel, ConfigDict
 
 from kedro_dagster.constants import NOTHING_OUTPUT
+from kedro_dagster.execution import _check_pipeline_hooks_ran
 from kedro_dagster.utils import (
     _create_pydantic_model_from_dict,
     _get_node_group_name,
@@ -334,29 +335,23 @@ class NodeTranslator:
     def create_op(
         self,
         node: "Node",
-        is_in_first_layer: bool = False,
-        is_in_last_layer: bool = True,
         partition_keys: dict[str, str] | None = None,
         partition_keys_per_in_asset_names: dict[str, list[str]] | None = None,
     ) -> dg.OpDefinition:
         """Create a Dagster op wrapping a Kedro node for use in a graph job.
 
         The op wires inputs/outputs to Dagster assets and propagates Kedro
-        hooks. When ``partition_keys`` is provided, the op name is suffixed
-        with the downstream partition key to ensure uniqueness per cloned
-        invocation.
+        node hooks. When ``partition_keys`` is provided, the op name is
+        suffixed with the downstream partition key to ensure uniqueness per
+        cloned invocation.
+
+        The op fails when its run did not fire the Kedro pipeline hooks. See
+        `kedro_dagster.execution.with_kedro_hooks`.
 
         Parameters
         ----------
         node : Node
             Kedro node to wrap.
-        is_in_first_layer : bool, optional
-            Whether the node is in the first topological layer of the
-            pipeline (adds a synthetic input to trigger
-            ``before_pipeline_run``).
-        is_in_last_layer : bool, optional
-            Whether the node is in the last topological layer (adds a
-            synthetic output to trigger ``after_pipeline_run``).
         partition_keys : dict[str, str] or None, optional
             Optional mapping with keys ``upstream_partition_key`` and
             ``downstream_partition_key`` encoded as
@@ -400,10 +395,6 @@ class NodeTranslator:
                 asset_key = get_asset_key_from_dataset_name(dataset_name, self._env)
                 ins[asset_name] = dg.In(asset_key=asset_key)
 
-        if is_in_first_layer:
-            # Add a dummy input to trigger `before_pipeline_run` hook
-            ins["before_pipeline_run_hook_output"] = dg.In(dagster_type=dg.Nothing)
-
         out: dict[str, dg.Out] = {}
         for dataset_name in node.outputs:
             asset_name = format_dataset_name(dataset_name)
@@ -414,10 +405,6 @@ class NodeTranslator:
                     dataset_name=dataset_name, asset_name=asset_name, node=node
                 )
                 out[asset_name] = dg.Out(**out_asset_params)
-
-        if is_in_last_layer:
-            # Add a dummy output to trigger `after_pipeline_run` hook
-            out[f"{op_name}_after_pipeline_run_hook_input"] = dg.Out(dagster_type=dg.Nothing)
 
         NodeParametersConfig = self._get_node_parameters_config(node)
 
@@ -462,6 +449,7 @@ class NodeTranslator:
                 Node outputs as a single value, tuple, or ``None`` when
                 no outputs.
             """
+            _check_pipeline_hooks_ran(context)
             context.log.info(f"Running node `{node.name}` in graph. Dagster run_id = {context.run_id}")
             config_values = config.model_dump()  # type: ignore[attr-defined]
 
@@ -568,14 +556,10 @@ class NodeTranslator:
                 ):
                     outputs[out_dataset_name] = None
 
-            if len(outputs) > 0:
-                res = tuple(outputs.values())
-                if is_in_last_layer:
-                    res += (None,)
-                elif len(outputs) == 1:
-                    return res[0]
-
-                return res
+            if len(outputs) == 1:
+                return next(iter(outputs.values()))
+            if len(outputs) > 1:
+                return tuple(outputs.values())
 
             return None
 

@@ -23,7 +23,7 @@ The table below summarizes the correspondence between Kedro and Dagster concepts
 | **Node**        | Op, Asset               | Each [Kedro node](https://docs.kedro.org/en/stable/build/nodes/) becomes a Dagster op. Node parameters are passed as config. |
 | **Pipeline**    | Job                     | [Kedro pipelines](https://docs.kedro.org/en/stable/build/pipeline_introduction/) are filtered and translated into Dagster jobs. Jobs can be scheduled and target executors. |
 | **Dataset**     | Asset, IO Manager       | Each [Kedro catalog](https://docs.kedro.org/en/stable/catalog-data/introduction/) dataset becomes a Dagster asset managed by a dedicated IO manager. |
-| **Hooks**       | Hooks, Sensors          | [Kedro hooks](https://docs.kedro.org/en/stable/extend/hooks/introduction/) are executed at the appropriate points in the Dagster job lifecycle. |
+| **Hooks**       | Executor, ops           | [Kedro hooks](https://docs.kedro.org/en/stable/extend/hooks/introduction/) are executed at the appropriate points in the Dagster job lifecycle. |
 | **Parameters**  | Config, Resources       | [Kedro parameters](https://docs.kedro.org/en/stable/configuration/parameters.html) are passed as Dagster config. |
 | **Logging**     | Logger                  | [Kedro logging](https://docs.kedro.org/en/stable/develop/logging/) is integrated with Dagster's logging system. |
 
@@ -68,9 +68,11 @@ All [Kedro hooks](https://docs.kedro.org/en/stable/extend/hooks/introduction/) a
 
 - **Dataset hooks** (`before_dataset_loaded`, `after_dataset_loaded`, `before_dataset_saved`, `after_dataset_saved`): Called in each Dagster IO manager's `handle_output` and `load_input` methods.
 - **Node hooks** (`before_node_run`, `after_node_run`, `on_node_error`): Wrapped in the corresponding Dagster op.
-- **Context and catalog hooks** (`after_context_created`, `after_catalog_created`): Called in a Dagster op at the beginning of each job, alongside `before_pipeline_run`.
-- **Pipeline completion** (`after_pipeline_run`): Called in a Dagster op at the end of each job.
-- **Pipeline error** (`on_pipeline_error`): Embedded in a dedicated Dagster sensor triggered by run failures.
+- **Context and catalog hooks** (`after_context_created`, `after_catalog_created`): Called by the job executor before the first step of each run, followed by `before_pipeline_run`.
+- **Pipeline completion** (`after_pipeline_run`): Called by the job executor after the last step of a successful run.
+- **Pipeline error** (`on_pipeline_error`): Called by the job executor when a step fails or the run is terminated.
+
+The executor fires the pipeline hooks only when it is wrapped with [`with_kedro_hooks`](../api/generated/kedro_dagster.execution.with_kedro_hooks.md). See [Hook Lifecycle](hook-lifecycle.md#pipeline-level-hooks).
 
 This means integrations like `kedro-mlflow` that rely on hooks work automatically in Dagster without any additional code.
 
