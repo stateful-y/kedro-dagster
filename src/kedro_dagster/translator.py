@@ -1,8 +1,8 @@
 """High-level translation from a Kedro project into a Dagster code location.
 
 This module orchestrates the end-to-end conversion from a Kedro project
-into a Dagster code location composed of assets, jobs, resources, schedules,
-sensors, and loggers. It bootstraps the Kedro session, loads configuration,
+into a Dagster code location composed of assets, jobs, resources, schedules
+and loggers. It bootstraps the Kedro session, loads configuration,
 translates the catalog and nodes, and wires the resulting definitions together."""
 
 from dataclasses import dataclass

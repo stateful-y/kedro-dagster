@@ -15,15 +15,20 @@ the Dagster run worker, the process that executes the execution plan:
 Both add the run tag ``kedro_dagster/pipeline_hooks``. The node ops of these
 jobs check that tag and fail when it is missing, so that a run never executes
 nodes without its pipeline hooks.
+
+The hooks fire inside the run worker. When that process is killed, for
+example by the operating system when it runs out of memory, no hook fires,
+as with a killed ``kedro run`` process.
 """
 
-from collections.abc import Iterator, Mapping
+import uuid
+from collections.abc import Generator, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from logging import getLogger
 from typing import TYPE_CHECKING, Any
 
 import dagster as dg
-from dagster._core.executor.base import Executor
 
 if TYPE_CHECKING:
     from dagster._core.events import DagsterEvent
@@ -38,9 +43,6 @@ LOGGER = getLogger(__name__)
 
 PIPELINE_HOOKS_TAG = "kedro_dagster/pipeline_hooks"
 """Run tag set when kedro-dagster fired the pipeline hooks of the run."""
-
-PIPELINE_HOOKS_TAG_VALUE = "executor"
-"""Value of `PIPELINE_HOOKS_TAG` on runs whose pipeline hooks fired."""
 
 PIPELINE_HOOKS_NOT_RUN_MESSAGE = (
     "The Kedro pipeline hooks (`before_pipeline_run`, `after_pipeline_run` and `on_pipeline_error`) "
@@ -74,38 +76,15 @@ class _KedroJob:
     catalog: "CatalogProtocol"
 
 
-# Op jobs built by kedro-dagster, keyed by Dagster job name. A module-level
-# dictionary is enough: Dagster requires job names to be unique within a code
-# location, and each process loads the code location once. When a job with the
-# same name is translated again in the same process, the last one is kept.
+# Op jobs built by kedro-dagster, keyed by Dagster job name. `PipelineTranslator`
+# fills it when it builds a job, and the executor and `execute_in_process` read
+# it. A module-level dictionary is enough: Dagster requires job names to be
+# unique within a code location, and each process loads the code location once.
+# Known limit: when a job with the same name is translated again in the same
+# process, for example by two Kedro projects with the same env and pipeline
+# names, the last one is kept. A run of a job missing from it, such as an asset
+# job, executes without pipeline hooks.
 _KEDRO_JOBS: dict[str, _KedroJob] = {}
-
-
-def _register_job(
-    job_name: str,
-    kedro_run: dg.ConfigurableResource,
-    pipeline: "Pipeline",
-    hook_manager: "PluginManager",
-    catalog: "CatalogProtocol",
-) -> None:
-    """Register an op job built by kedro-dagster.
-
-    Parameters
-    ----------
-    job_name : str
-        Dagster job name.
-    kedro_run : ConfigurableResource
-        The ``kedro_run`` resource of the job.
-    pipeline : Pipeline
-        Kedro pipeline translated into the job.
-    hook_manager : PluginManager
-        Kedro hook manager.
-    catalog : CatalogProtocol
-        Kedro data catalog.
-    """
-    _KEDRO_JOBS[job_name] = _KedroJob(
-        kedro_run=kedro_run, pipeline=pipeline, hook_manager=hook_manager, catalog=catalog
-    )
 
 
 def _error_info_to_exception(error_info: Any) -> Exception:
@@ -185,6 +164,7 @@ class _PipelineHooks:
     ) -> None:
         self._kedro_job = kedro_job
         self._dagster_run_id = dagster_run_id
+        self._failure: BaseException | None = None
         kedro_run_config = (run_config or {}).get("resources", {}).get("kedro_run")
         resource_config = {"kedro_run": kedro_run_config} if kedro_run_config is not None else None
         with dg.build_resources(
@@ -234,8 +214,45 @@ class _PipelineHooks:
             catalog=self._kedro_job.catalog,
         )
 
+    def record_failure(self, error: BaseException) -> None:
+        """Record the error of a failed step. Only the first error is kept.
 
-class _KedroPipelineHooksExecutor(Executor):
+        Parameters
+        ----------
+        error : BaseException
+            Error of the failed step.
+        """
+        if self._failure is None:
+            self._failure = error
+
+    @contextmanager
+    def around_run(self) -> Generator[None, None, None]:
+        """Fire the pipeline hooks around the execution of a run.
+
+        ``before_pipeline_run`` fires on entry. When the block raises,
+        ``on_pipeline_error`` fires with that error and the error propagates.
+        Otherwise ``on_pipeline_error`` fires with the first error passed to
+        `record_failure`, or ``after_pipeline_run`` fires when there is none.
+
+        Yields
+        ------
+        None
+            Control to the block that executes the run.
+        """
+        self.before_pipeline_run()
+        try:
+            yield
+        except BaseException as exc:
+            # Includes GeneratorExit when the run is terminated.
+            self.on_pipeline_error(exc)
+            raise
+        if self._failure is not None:
+            self.on_pipeline_error(self._failure)
+        else:
+            self.after_pipeline_run()
+
+
+class _KedroPipelineHooksExecutor(dg.Executor):
     """Executor that fires the Kedro pipeline hooks around another executor.
 
     Parameters
@@ -244,7 +261,7 @@ class _KedroPipelineHooksExecutor(Executor):
         Executor that executes the plan.
     """
 
-    def __init__(self, inner: Executor) -> None:
+    def __init__(self, inner: dg.Executor) -> None:
         self._inner = inner
 
     @property
@@ -279,24 +296,12 @@ class _KedroPipelineHooksExecutor(Executor):
             return
 
         hooks = _PipelineHooks(kedro_job, dagster_run.run_config, dagster_run.run_id)
-        hooks.before_pipeline_run()
-        plan_context.instance.add_run_tags(dagster_run.run_id, {PIPELINE_HOOKS_TAG: PIPELINE_HOOKS_TAG_VALUE})
-
-        first_step_failure = None
-        try:
+        with hooks.around_run():
+            plan_context.instance.add_run_tags(dagster_run.run_id, {PIPELINE_HOOKS_TAG: "true"})
             for event in self._inner.execute(plan_context, execution_plan):
-                if first_step_failure is None and event.is_step_failure:
-                    first_step_failure = event
+                if event.is_step_failure:
+                    hooks.record_failure(_step_failure_to_exception(event))
                 yield event
-        except BaseException as exc:
-            # Includes GeneratorExit when the run is terminated. Nothing is yielded after it.
-            hooks.on_pipeline_error(exc)
-            raise
-
-        if first_step_failure is not None:
-            hooks.on_pipeline_error(_step_failure_to_exception(first_step_failure))
-        else:
-            hooks.after_pipeline_run()
 
 
 class _KedroHooksExecutorDefinition(dg.ExecutorDefinition):
@@ -357,7 +362,7 @@ def with_kedro_hooks(executor_def: dg.ExecutorDefinition) -> dg.ExecutorDefiniti
             f"Executor '{executor_def.name}' has no executor creation function, so kedro-dagster cannot wrap it."
         )
 
-    def executor_creation_fn(init_context: dg.InitExecutorContext) -> Executor:
+    def executor_creation_fn(init_context: dg.InitExecutorContext) -> dg.Executor:
         inner = inner_creation_fn(init_context)
         # `.configured()` on a wrapped definition returns a plain ExecutorDefinition
         # whose executor already fires the hooks. Do not wrap that executor twice.
@@ -384,6 +389,7 @@ def execute_in_process(
     partition_key: str | None = None,
     raise_on_error: bool = True,
     op_selection: list[str] | None = None,
+    asset_selection: Sequence[dg.AssetKey] | None = None,
     run_id: str | None = None,
     input_values: Mapping[str, Any] | None = None,
     tags: Mapping[str, str] | None = None,
@@ -414,6 +420,8 @@ def execute_in_process(
         fires either way.
     op_selection : list[str] or None, optional
         Ops to execute.
+    asset_selection : Sequence[AssetKey] or None, optional
+        Assets to execute.
     run_id : str or None, optional
         ID of the run. Generated when omitted.
     input_values : Mapping[str, Any] or None, optional
@@ -439,6 +447,7 @@ def execute_in_process(
         "partition_key": partition_key,
         "raise_on_error": raise_on_error,
         "op_selection": op_selection,
+        "asset_selection": asset_selection,
         "input_values": input_values,
         "resources": resources,
     }
@@ -447,32 +456,19 @@ def execute_in_process(
     if kedro_job is None:
         return job.execute_in_process(run_id=run_id, tags=tags, **execute_kwargs)
 
-    from dagster._core.utils import make_new_run_id
-
     run_config_dict = run_config.to_config_dict() if isinstance(run_config, dg.RunConfig) else run_config
-    run_id = run_id or make_new_run_id()
+    run_id = run_id or str(uuid.uuid4())
     hooks = _PipelineHooks(kedro_job, run_config_dict, run_id, kedro_run_def=(resources or {}).get("kedro_run"))
-    hooks.before_pipeline_run()
-
-    try:
+    with hooks.around_run():
         result = job.execute_in_process(
-            run_id=run_id,
-            tags={**(tags or {}), PIPELINE_HOOKS_TAG: PIPELINE_HOOKS_TAG_VALUE},
-            **execute_kwargs,
+            run_id=run_id, tags={**(tags or {}), PIPELINE_HOOKS_TAG: "true"}, **execute_kwargs
         )
-    except BaseException as exc:
-        hooks.on_pipeline_error(exc)
-        raise
-
-    if result.success:
-        hooks.after_pipeline_run()
-    else:
-        step_failure = next((event for event in result.all_events if event.is_step_failure), None)
-        if step_failure is not None:
-            error: Exception = _step_failure_to_exception(step_failure)
-        else:
-            error = RuntimeError(f"The Dagster run {result.run_id} failed.")
-        hooks.on_pipeline_error(error)
+        if not result.success:
+            step_failure = next((event for event in result.all_events if event.is_step_failure), None)
+            if step_failure is not None:
+                hooks.record_failure(_step_failure_to_exception(step_failure))
+            else:
+                hooks.record_failure(RuntimeError(f"The Dagster run {result.run_id} failed."))
 
     return result
 
@@ -483,6 +479,9 @@ def _check_pipeline_hooks_ran(context: dg.OpExecutionContext) -> None:
     The tag is read from the instance and not from ``context.run``: the
     executor adds it after the run record that ``context.run`` holds was
     loaded.
+
+    This is a check against a missing executor wrapper, not a security
+    control: anyone who can launch a run can also set the tag.
 
     Parameters
     ----------
@@ -495,5 +494,5 @@ def _check_pipeline_hooks_ran(context: dg.OpExecutionContext) -> None:
         If the run has no `PIPELINE_HOOKS_TAG` tag.
     """
     dagster_run = context.instance.get_run_by_id(context.run_id)
-    if dagster_run is None or dagster_run.tags.get(PIPELINE_HOOKS_TAG) != PIPELINE_HOOKS_TAG_VALUE:
+    if dagster_run is None or PIPELINE_HOOKS_TAG not in dagster_run.tags:
         raise RuntimeError(PIPELINE_HOOKS_NOT_RUN_MESSAGE)

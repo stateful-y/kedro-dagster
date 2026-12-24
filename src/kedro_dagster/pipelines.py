@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import dagster as dg
 from kedro.pipeline import Pipeline
 
-from kedro_dagster.execution import _register_job, with_kedro_hooks
+from kedro_dagster.execution import _KEDRO_JOBS, _KedroJob, with_kedro_hooks
 from kedro_dagster.kedro import KedroRunTranslator
 from kedro_dagster.utils import (
     _is_param_name,
@@ -424,8 +424,7 @@ class PipelineTranslator:
             config=loggers_config,
         )
 
-        _register_job(
-            job.name,
+        _KEDRO_JOBS[job.name] = _KedroJob(
             kedro_run=kedro_run_resource,
             pipeline=pipeline,
             hook_manager=self._hook_manager,

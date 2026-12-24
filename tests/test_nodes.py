@@ -9,7 +9,8 @@ import pytest
 from kedro.framework.project import pipelines
 from kedro.framework.session import KedroSession
 from kedro.framework.startup import bootstrap_project
-from kedro.pipeline import Pipeline
+from kedro.io import DataCatalog, MemoryDataset
+from kedro.pipeline import Pipeline, node
 from kedro.pipeline.node import Node
 
 from kedro_dagster.catalog import CatalogTranslator
@@ -396,3 +397,51 @@ class TestNodeTranslatorGroupName:
                     assert "group_name" not in spec.metadata, (
                         "group_name should be removed from metadata dict and set as attribute"
                     )
+
+
+def _no_output(x):
+    return None
+
+
+def _one_output(x):
+    return 2 * x
+
+
+def _two_outputs(x):
+    return x, 2 * x
+
+
+class TestNodeOpReturnValue:
+    """The value a node op returns for nodes with zero, one or two outputs."""
+
+    @pytest.mark.parametrize(
+        ("func", "outputs", "expected"),
+        [
+            (_no_output, None, None),
+            (_one_output, "out_a", 10),
+            (_two_outputs, ["out_a", "out_b"], (5, 10)),
+        ],
+        ids=["no_output", "one_output", "two_outputs"],
+    )
+    def test_returns_none_value_or_tuple(self, mocker, func, outputs, expected):
+        """No output gives `None`, one output its value, and several outputs a tuple in output order."""
+        # The op is called directly, outside a Dagster run, so no executor fires the pipeline hooks.
+        mocker.patch("kedro_dagster.nodes._check_pipeline_hooks_ran")
+        mocker.patch("kedro_dagster.nodes._get_node_group_name", return_value="test_pipeline")
+        pipeline = Pipeline([node(func=func, inputs="input_data", outputs=outputs, name="test_node")])
+        catalog = DataCatalog(
+            datasets={name: MemoryDataset() for name in ["input_data", "out_a", "out_b"]},
+        )
+        op_def = NodeTranslator(
+            pipelines=[pipeline],
+            catalog=catalog,
+            hook_manager=mocker.Mock(),
+            run_id="test_run",
+            asset_partitions={},
+            named_resources={},
+            env="base",
+        ).create_op(pipeline.nodes[0])
+
+        result = op_def(dg.build_op_context(resources={}, op_config={}), input_data=5)
+
+        assert result == expected

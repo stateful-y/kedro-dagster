@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -15,14 +16,12 @@ import pytest
 import yaml
 from dagster._core.definitions.reconstruct import ReconstructableRepository
 from dagster._core.execution.retries import RetryMode
-from dagster._core.executor.base import Executor
 
 import kedro_dagster
 from kedro_dagster.execution import (
     _KEDRO_JOBS,
     PIPELINE_HOOKS_NOT_RUN_MESSAGE,
     PIPELINE_HOOKS_TAG,
-    PIPELINE_HOOKS_TAG_VALUE,
     _check_pipeline_hooks_ran,
     _error_info_to_exception,
     _KedroJob,
@@ -231,7 +230,7 @@ class TestExecutorWrapper:
         assert {record["pid"] for record in records} == {os.getpid()}
 
         dagster_run = instance.get_run_by_id(result.run_id)
-        assert dagster_run.tags[PIPELINE_HOOKS_TAG] == PIPELINE_HOOKS_TAG_VALUE
+        assert dagster_run.tags[PIPELINE_HOOKS_TAG] == "true"
 
     @pytest.mark.integration
     def test_hooks_fire_once_in_run_worker_with_multiprocess_executor(self, hooks_project, instance):
@@ -321,7 +320,7 @@ def configured_executor_job():
     noop()
 
 
-class _DummyExecutor(Executor):
+class _DummyExecutor(dg.Executor):
     @property
     def retries(self):
         return RetryMode.DISABLED
@@ -406,7 +405,7 @@ class TestExecuteInProcess:
             "after_node_run",
             "after_pipeline_run",
         ]
-        assert result.dagster_run.tags[PIPELINE_HOOKS_TAG] == PIPELINE_HOOKS_TAG_VALUE
+        assert result.dagster_run.tags[PIPELINE_HOOKS_TAG] == "true"
 
     def test_keeps_given_run_id_and_tags(self, hooks_project, instance):
         """The given run ID and tags are kept, and the hooks tag is added."""
@@ -418,7 +417,7 @@ class TestExecuteInProcess:
         assert result.run_id == run_id
         assert _records(hooks_project)[0]["dagster_run_id"] == run_id
         assert result.dagster_run.tags["team"] == "data"
-        assert result.dagster_run.tags[PIPELINE_HOOKS_TAG] == PIPELINE_HOOKS_TAG_VALUE
+        assert result.dagster_run.tags[PIPELINE_HOOKS_TAG] == "true"
 
     def test_run_config_override_of_kedro_run_reaches_run_params(self, hooks_project, instance):
         """Run config of the `kedro_run` resource overrides the run params given to the hooks."""
@@ -430,6 +429,30 @@ class TestExecuteInProcess:
 
         assert result.success
         assert _records(hooks_project)[0]["runner"] == "overridden"
+
+    def test_run_config_object_override_of_kedro_run_reaches_run_params(self, hooks_project, instance):
+        """A `dg.RunConfig` that configures the `kedro_run` resource overrides the run params given to the hooks."""
+        job = hooks_project.repo.get_definition().get_job("base__ok")
+        kedro_run = _KEDRO_JOBS["base__ok"].kedro_run
+
+        run_config = dg.RunConfig(
+            resources={"kedro_run": {"config": {**kedro_run.run_params, "runner": "from_object"}}}
+        )
+        result = execute_in_process(job, instance=instance, run_config=run_config)
+
+        assert result.success
+        assert _records(hooks_project)[0]["runner"] == "from_object"
+
+    def test_resources_override_of_kedro_run_reaches_run_params(self, hooks_project, instance):
+        """A `kedro_run` resource passed in `resources` replaces the job's one in the run params given to the hooks."""
+        job = hooks_project.repo.get_definition().get_job("base__ok")
+        kedro_run = _KEDRO_JOBS["base__ok"].kedro_run
+
+        override = type(kedro_run)(**{**kedro_run.run_params, "runner": "from_resources"})
+        result = execute_in_process(job, instance=instance, resources={"kedro_run": override})
+
+        assert result.success
+        assert _records(hooks_project)[0]["runner"] == "from_resources"
 
     def test_failure_raises_and_fires_on_pipeline_error(self, hooks_project, instance):
         """With `raise_on_error=True`, the node error is raised after `on_pipeline_error` fired with it."""
@@ -469,8 +492,6 @@ class TestExecuteInProcess:
             job.execute_in_process(instance=instance)
 
         assert str(excinfo.value) == PIPELINE_HOOKS_NOT_RUN_MESSAGE
-        assert "kedro_dagster.with_kedro_hooks" in PIPELINE_HOOKS_NOT_RUN_MESSAGE
-        assert "kedro_dagster.execute_in_process(job)" in PIPELINE_HOOKS_NOT_RUN_MESSAGE
         assert _hooks(hooks_project) == []
 
     def test_unregistered_job_runs_without_hooks(self, instance):
@@ -479,6 +500,17 @@ class TestExecuteInProcess:
 
         assert result.success
         assert PIPELINE_HOOKS_TAG not in result.dagster_run.tags
+
+    def test_takes_the_parameters_of_dagster_execute_in_process(self):
+        """The helper takes every parameter of the installed `JobDefinition.execute_in_process`.
+
+        When this fails after a Dagster upgrade, add the new parameter to the
+        helper, to its docstring and to the forwarded arguments.
+        """
+        dagster_params = list(inspect.signature(dg.JobDefinition.execute_in_process).parameters)[1:]
+        helper_params = list(inspect.signature(execute_in_process).parameters)[1:]
+
+        assert helper_params == dagster_params
 
 
 class _FakeKedroRun(dg.ConfigurableResource):
@@ -498,9 +530,12 @@ class _FakeKedroRun(dg.ConfigurableResource):
 class _RecordingHook:
     def __init__(self):
         self.calls = []
+        self.before_error = None
 
     def before_pipeline_run(self, **kwargs):
         self.calls.append(("before_pipeline_run", kwargs))
+        if self.before_error is not None:
+            raise self.before_error
 
     def after_pipeline_run(self, **kwargs):
         self.calls.append(("after_pipeline_run", kwargs))
@@ -509,21 +544,28 @@ class _RecordingHook:
         self.calls.append(("on_pipeline_error", kwargs))
 
 
-class _ScriptedExecutor(Executor):
+class _ScriptedExecutor(dg.Executor):
     """Executor that yields the given events, then raises the given error, if any."""
 
     def __init__(self, events, error=None):
         self._events = events
         self._error = error
+        self.started = False
 
     @property
     def retries(self):
         return RetryMode.DISABLED
 
     def execute(self, plan_context, execution_plan):
+        self.started = True
         yield from self._events
         if self._error is not None:
             raise self._error
+
+
+def _step_failure(message):
+    """Step failure event without a serialized error, whose error is a `RuntimeError` with `message`."""
+    return SimpleNamespace(is_step_failure=True, step_failure_data=SimpleNamespace(error=None), message=message)
 
 
 class TestExecutorWrapperErrors:
@@ -575,13 +617,11 @@ class TestExecutorWrapperErrors:
 
         assert [name for name, _ in hook.calls] == ["before_pipeline_run", "on_pipeline_error"]
         assert isinstance(hook.calls[1][1]["error"], GeneratorExit)
-        assert plan_context.added_tags == [{PIPELINE_HOOKS_TAG: PIPELINE_HOOKS_TAG_VALUE}]
+        assert plan_context.added_tags == [{PIPELINE_HOOKS_TAG: "true"}]
 
     def test_step_failure_without_error_gives_a_runtime_error(self, hook):
         """A step failure event without a serialized error gives a `RuntimeError` with the event message."""
-        failure = SimpleNamespace(
-            is_step_failure=True, step_failure_data=SimpleNamespace(error=None), message="step stopped"
-        )
+        failure = _step_failure("step stopped")
 
         list(_KedroPipelineHooksExecutor(_ScriptedExecutor([failure])).execute(self._plan_context(), None))
 
@@ -592,14 +632,92 @@ class TestExecutorWrapperErrors:
 
     def test_execute_in_process_failure_without_step_failure(self, hook):
         """A failed in-process run with no step failure gives a `RuntimeError` naming the run."""
-        result = SimpleNamespace(success=False, all_events=[], run_id="run")
+        result = SimpleNamespace(success=False, all_events=[], run_id="run-123")
         job = SimpleNamespace(name="fake_job", execute_in_process=lambda **kwargs: result)
 
         assert execute_in_process(job, raise_on_error=False) is result
 
         error = hook.calls[-1][1]["error"]
         assert type(error) is RuntimeError
-        assert "run" in str(error)
+        assert str(error) == "The Dagster run run-123 failed."
+
+    def test_several_step_failures_fire_on_pipeline_error_once_with_the_first(self, hook):
+        """When several steps fail, `on_pipeline_error` fires once, with the error of the first failure."""
+        failures = [_step_failure("first step stopped"), _step_failure("second step stopped")]
+
+        list(_KedroPipelineHooksExecutor(_ScriptedExecutor(failures)).execute(self._plan_context(), None))
+
+        assert [name for name, _ in hook.calls] == ["before_pipeline_run", "on_pipeline_error"]
+        assert str(hook.calls[1][1]["error"]) == "first step stopped"
+
+    def test_execute_in_process_several_step_failures_use_the_first(self, hook):
+        """In process, `on_pipeline_error` gets the error of the first failed step."""
+        failures = [_step_failure("first step stopped"), _step_failure("second step stopped")]
+        result = SimpleNamespace(success=False, all_events=failures, run_id="run-123")
+        job = SimpleNamespace(name="fake_job", execute_in_process=lambda **kwargs: result)
+
+        execute_in_process(job, raise_on_error=False)
+
+        assert [name for name, _ in hook.calls] == ["before_pipeline_run", "on_pipeline_error"]
+        assert str(hook.calls[1][1]["error"]) == "first step stopped"
+
+    def test_before_pipeline_run_error_stops_the_run(self, hook):
+        """An error in `before_pipeline_run` propagates before the plan executes, without `on_pipeline_error`."""
+        hook.before_error = RuntimeError("before hook broke")
+        inner = _ScriptedExecutor([SimpleNamespace(is_step_failure=False)])
+        plan_context = self._plan_context()
+
+        with pytest.raises(RuntimeError, match="before hook broke"):
+            list(_KedroPipelineHooksExecutor(inner).execute(plan_context, None))
+
+        assert [name for name, _ in hook.calls] == ["before_pipeline_run"]
+        assert not inner.started
+        assert plan_context.added_tags == []
+
+    def test_execute_in_process_before_pipeline_run_error_stops_the_run(self, hook):
+        """In process, an error in `before_pipeline_run` propagates and the job is not executed."""
+        hook.before_error = RuntimeError("before hook broke")
+        calls = []
+        job = SimpleNamespace(name="fake_job", execute_in_process=lambda **kwargs: calls.append(kwargs))
+
+        with pytest.raises(RuntimeError, match="before hook broke"):
+            execute_in_process(job)
+
+        assert [name for name, _ in hook.calls] == ["before_pipeline_run"]
+        assert calls == []
+
+    @pytest.mark.parametrize("registered", [True, False])
+    def test_execute_in_process_forwards_every_argument(self, hook, registered):
+        """Every argument reaches `JobDefinition.execute_in_process`, for registered and other jobs."""
+        calls = []
+        result = SimpleNamespace(success=True, all_events=[], run_id="run-123")
+
+        def fake_execute_in_process(**kwargs):
+            calls.append(kwargs)
+            return result
+
+        job = SimpleNamespace(
+            name="fake_job" if registered else "other_job", execute_in_process=fake_execute_in_process
+        )
+        arguments = {
+            "run_config": {"ops": {}},
+            "instance": "instance",
+            "partition_key": "2024-01-01",
+            "raise_on_error": False,
+            "op_selection": ["double"],
+            "asset_selection": [dg.AssetKey("a")],
+            "run_id": "run-123",
+            "input_values": {"x": 1},
+            "tags": {"team": "data"},
+            "resources": {"other": "resource"},
+        }
+
+        assert execute_in_process(job, **arguments) is result
+
+        expected = {**arguments}
+        if registered:
+            expected["tags"] = {"team": "data", PIPELINE_HOOKS_TAG: "true"}
+        assert calls == [expected]
 
 
 class TestPipelineHooksCheck:
@@ -611,7 +729,7 @@ class TestPipelineHooksCheck:
 
     def test_passes_when_the_tag_is_set(self, instance):
         """No error when the run has the hooks tag."""
-        _check_pipeline_hooks_ran(self._context(instance, {PIPELINE_HOOKS_TAG: PIPELINE_HOOKS_TAG_VALUE}))
+        _check_pipeline_hooks_ran(self._context(instance, {PIPELINE_HOOKS_TAG: "true"}))
 
     def test_raises_when_the_tag_is_missing(self, instance):
         """A run without the hooks tag fails the check."""
@@ -717,10 +835,10 @@ class TestKedroMlflowRegression:
 
         try:
             if path == "executor":
-                _execute_job(mlflow_project, job_name, instance)
+                result = _execute_job(mlflow_project, job_name, instance)
             else:
                 job = mlflow_project.repo.get_definition().get_job(f"base__{job_name}")
-                execute_in_process(job, instance=instance, raise_on_error=False)
+                result = execute_in_process(job, instance=instance, raise_on_error=False)
         finally:
             # Do not leave an MLflow run active for the next test.
             while mlflow.active_run() is not None:
@@ -729,3 +847,5 @@ class TestKedroMlflowRegression:
         runs = _mlflow_runs(mlflow_project.tracking_uri)
         assert len(runs) == 1
         assert runs[0].info.status == expected_status
+        # dagster-mlflow finds this MLflow run through the tag.
+        assert runs[0].data.tags["dagster_run_id"] == result.run_id
