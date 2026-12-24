@@ -23,7 +23,7 @@ The table below summarizes the correspondence between Kedro and Dagster concepts
 | **Node**        | Op, Asset               | Each [Kedro node](https://docs.kedro.org/en/stable/build/nodes/) becomes a Dagster op. Node parameters are passed as config. |
 | **Pipeline**    | Job                     | [Kedro pipelines](https://docs.kedro.org/en/stable/build/pipeline_introduction/) are filtered and translated into Dagster jobs. Jobs can be scheduled and target executors. |
 | **Dataset**     | Asset, IO Manager       | Each [Kedro catalog](https://docs.kedro.org/en/stable/catalog-data/introduction/) dataset becomes a Dagster asset managed by a dedicated IO manager. |
-| **Hooks**       | Executor, ops           | [Kedro hooks](https://docs.kedro.org/en/stable/extend/hooks/introduction/) are executed at the appropriate points in the Dagster job lifecycle. |
+| **Hooks**       | Executor, node ops, IO managers | [Kedro hooks](https://docs.kedro.org/en/stable/extend/hooks/introduction/) are executed at the appropriate points in the Dagster job lifecycle. |
 | **Parameters**  | Config, Resources       | [Kedro parameters](https://docs.kedro.org/en/stable/configuration/parameters.html) are passed as Dagster config. |
 | **Logging**     | Logger                  | [Kedro logging](https://docs.kedro.org/en/stable/develop/logging/) is integrated with Dagster's logging system. |
 

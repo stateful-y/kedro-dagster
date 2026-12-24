@@ -127,7 +127,7 @@ jobs:
   data_science:
     pipeline:
       pipeline_name: data_science
-    loggers: ["console logger"]
+    loggers: ["console_logger"]
     schedule: daily
     executor: sequential
 ```
@@ -230,9 +230,9 @@ The "Resources" tab shows one Dagster IO Manager per Kedro dataset; these interf
 The "Automation" tab shows the schedules defined in `dagster.yml`. Kedro-Dagster creates no sensor.
 
 <figure markdown>
-![List of the schedules and sensors involved in the specified jobs](../../assets/getting-started/automation_list_dark.png#only-dark){data-gallery="automation-dark"}
-![List of the schedules and sensors involved in the specified jobs](../../assets/getting-started/automation_list_light.png#only-light){data-gallery="automation-light"}
-<figcaption>Schedule and Sensor List.</figcaption>
+![List of the schedules of the specified jobs](../../assets/getting-started/automation_list_dark.png#only-dark){data-gallery="automation-dark"}
+![List of the schedules of the specified jobs](../../assets/getting-started/automation_list_light.png#only-light){data-gallery="automation-light"}
+<figcaption>Schedule List.</figcaption>
 </figure>
 
 ---

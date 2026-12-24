@@ -18,7 +18,8 @@ Kedro-Dagster supports the following hook specifications:
 - `after_catalog_created`: fires after the Kedro catalog is built
 - `before_pipeline_run`: fires before the pipeline graph begins executing
 - `after_pipeline_run`: fires after all nodes in the pipeline have completed
-- `on_pipeline_error`: fires when a pipeline run fails
+- `on_pipeline_error`: fires when a pipeline run fails or is terminated
+  (see [Pipeline-Level Hooks](#pipeline-level-hooks))
 - `before_node_run`: fires before each individual node executes
 - `after_node_run`: fires after each individual node completes
 - `on_node_error`: fires when an individual node raises an exception
@@ -64,9 +65,11 @@ Dagster's in-process executor, so the wrapper does not run there. Use
 instead. It takes the same arguments and fires the same hooks around the run.
 
 Each run whose pipeline hooks fired gets the run tag
-`kedro_dagster/pipeline_hooks: executor`. A node op checks this tag and
-fails with an error that names both fixes when it is missing. This prevents
-a run from executing nodes without its pipeline hooks.
+`kedro_dagster/pipeline_hooks`. A node op checks this tag and fails with an
+error that names both fixes when it is missing. This prevents a run from
+executing nodes without its pipeline hooks because the executor is not
+wrapped. It is not a security control: anyone who can launch a run can set
+the tag.
 
 ### Node-Level Hooks
 
@@ -128,6 +131,38 @@ process. These ops and the sensor are removed. To upgrade:
 3. Remove references to the removed ops and to `on_pipeline_error_sensor`,
    for example in op selections, run status sensors or alerts.
    `DagsterCodeLocation.named_sensors` is now always empty.
+
+### Runs whose run worker is killed
+
+`on_pipeline_error` now fires in the run worker. When that process is killed
+without raising, for example by an out-of-memory kill, or when run monitoring
+marks the run failed after it lost the worker, no pipeline hook fires. A
+killed `kedro run` process fires no hook either. The removed sensor ran in the
+daemon, so it fired in these cases.
+
+With kedro-mlflow, the MLflow run of such a Dagster run stays `RUNNING`. To
+mark it failed, add a run failure sensor of your own to
+`dg.Definitions(sensors=[...])`:
+
+```python
+import dagster as dg
+import mlflow
+
+
+@dg.run_failure_sensor
+def fail_open_mlflow_runs(context: dg.RunFailureSensorContext) -> None:
+    run_id = context.dagster_run.run_id
+    runs = mlflow.search_runs(
+        filter_string=f"tags.dagster_run_id = '{run_id}' and attributes.status = 'RUNNING'",
+        search_all_experiments=True,
+        output_format="list",
+    )
+    for run in runs:
+        mlflow.MlflowClient().set_terminated(run.info.run_id, status="FAILED")
+```
+
+The sensor runs in the Dagster daemon, so the daemon needs the MLflow tracking
+URI of the project, for example through `MLFLOW_TRACKING_URI`.
 
 ## See also
 
