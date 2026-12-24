@@ -31,6 +31,7 @@ class RecordingHooks:
     after_node_run_calls: list[str] = field(default_factory=list)
     before_pipeline_run_calls: int = 0
     after_pipeline_run_calls: int = 0
+    after_pipeline_run_results: list = field(default_factory=list)
     after_catalog_created_calls: int = 0
 
     @hook_impl
@@ -62,8 +63,9 @@ class RecordingHooks:
         self.before_pipeline_run_calls += 1
 
     @hook_impl
-    def after_pipeline_run(self, run_params, pipeline, catalog):
+    def after_pipeline_run(self, run_params, run_result, pipeline, catalog):
         self.after_pipeline_run_calls += 1
+        self.after_pipeline_run_results.append(run_result)
 
     @hook_impl
     def after_catalog_created(
@@ -194,6 +196,7 @@ class TestHooksEndToEnd:
 
         assert hooks.before_pipeline_run_calls == 1
         assert hooks.after_pipeline_run_calls == 1
+        assert hooks.after_pipeline_run_results == [{}]
 
         DEFAULT_PIPELINE_NODE_COUNT = 5
         assert len(hooks.before_node_run_calls) == DEFAULT_PIPELINE_NODE_COUNT

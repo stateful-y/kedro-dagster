@@ -5,7 +5,6 @@ which takes Kedro pipelines and produces fully wired Dagster jobs. It supports
 static fan-out of partitioned nodes, Kedro hook invocation via dedicated hook
 ops, and resource overrides per job."""
 
-import warnings
 from logging import getLogger
 from typing import TYPE_CHECKING, Any
 
@@ -306,25 +305,14 @@ class PipelineTranslator:
             kedro_run_resource = context.resources.kedro_run
             run_params = kedro_run_resource.run_params
 
-            # NOTE: We set run_results=None because, in the Dagster context, we do not have access
-            # to the Kedro run results dictionary (mapping dataset names to DatasetSaveError objects).
-            # This means that hooks relying on run_results for error reporting or post-processing
-            # will not receive this information. This is a known limitation of the Dagster integration.
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    r"Argument(s) 'run_result' which are declared in the hookspec cannot be found in this hook call",
-                    UserWarning,
-                    # NOTE: This filter depends on pluggy internals ('pluggy._hooks').
-                    # If pluggy changes its internal structure, this filter may need to be updated.
-                    "pluggy._hooks",
-                )
-                self._hook_manager.hook.after_pipeline_run(
-                    run_results=None,
-                    run_params=run_params,
-                    pipeline=pipeline,
-                    catalog=self._catalog,
-                )
+            # Kedro passes the pipeline's free outputs as `run_result`. A Dagster job does not
+            # return them, so the hook receives an empty dictionary.
+            self._hook_manager.hook.after_pipeline_run(
+                run_params=run_params,
+                run_result={},
+                pipeline=pipeline,
+                catalog=self._catalog,
+            )
 
         return after_pipeline_run_hook_op
 

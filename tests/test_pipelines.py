@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import warnings
 
 import dagster as dg
@@ -503,79 +502,9 @@ def test_pipeline_translator_executor_inline_missing(mocker):
         translator.to_dagster()
 
 
-def test_warning_filter_specificity():
-    """Test that the warning filter is specific to the exact message pattern."""
-    # Test that the regex pattern matches correctly
-    test_cases = [
-        # Should match (be filtered)
-        ("Argument(s) 'run_result' which are declared in the hookspec cannot be found in this hook call", True),
-        (
-            "Argument(s) 'run_results' which are declared in the hookspec cannot be found in this hook call",
-            False,
-        ),  # Different argument name
-        (
-            "Arguments 'run_result' which are declared in the hookspec cannot be found in this hook call",
-            False,
-        ),  # Different format
-        (
-            "Argument(s) 'other_arg' which are declared in the hookspec cannot be found in this hook call",
-            False,
-        ),  # Different argument
-        # Should not match (not be filtered)
-        ("Some completely different warning", False),
-        ("hookspec related but different message", False),
-        ("run_result mentioned but not hookspec", False),
-    ]
-
-    # This is the exact pattern used in the code
-    pattern = r"Argument\(s\) 'run_result' which are declared in the hookspec cannot be found in this hook call"
-
-    for message, should_match in test_cases:
-        matches = re.search(pattern, message) is not None
-        if should_match:
-            assert matches, f"Expected pattern to match '{message}' but it didn't"
-        else:
-            assert not matches, f"Expected pattern not to match '{message}' but it did"
-
-
-def test_warning_suppression_in_context():
-    """Test the actual warning suppression context manager usage."""
-    # Test that the context manager works as expected
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            r"Argument\(s\) 'run_result' which are declared in the hookspec cannot be found in this hook call",
-            UserWarning,
-            "pluggy._hooks",
-        )
-
-        # This should be suppressed but the test environment doesn't simulate the exact module
-        # Just test that the warning suppression pattern works as expected
-        original_warn = warnings.warn
-
-        captured_messages = []
-
-        def mock_warn(message, category=UserWarning, stacklevel=1, source=None):
-            captured_messages.append(str(message))
-
-        warnings.warn = mock_warn
-
-        try:
-            warnings.warn(
-                "Argument(s) 'run_result' which are declared in the hookspec cannot be found in this hook call",
-                UserWarning,
-                stacklevel=2,
-            )
-            # The warning was captured by our mock, which means it wasn't filtered by the context
-            # This is expected since we're not running in the exact pluggy context
-            assert len(captured_messages) == 1
-        finally:
-            warnings.warn = original_warn
-
-
 def test_create_after_pipeline_run_hook_op_method_exists(mocker):
     """Test that the _create_after_pipeline_run_hook_op method exists and can be called."""
-    # Create a minimal mock setup to test that the method exists and has the warning suppression
+    # Create a minimal mock setup to test that the method exists
     mock_context = mocker.Mock()
     mock_catalog = mocker.Mock()
     mock_context.catalog = mock_catalog
