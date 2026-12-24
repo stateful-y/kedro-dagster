@@ -363,6 +363,7 @@ def with_kedro_hooks(executor_def: dg.ExecutorDefinition) -> dg.ExecutorDefiniti
         )
 
     def executor_creation_fn(init_context: dg.InitExecutorContext) -> dg.Executor:
+        """Create the inner executor and wrap it so that it fires the pipeline hooks."""
         inner = inner_creation_fn(init_context)
         # `.configured()` on a wrapped definition returns a plain ExecutorDefinition
         # whose executor already fires the hooks. Do not wrap that executor twice.
