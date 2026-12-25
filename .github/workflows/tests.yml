@@ -51,7 +51,7 @@ jobs:
 
       - name: Install nox
         # renovate: datasource=pypi depName=nox
-        run: uv tool install nox==2026.10.20
+        run: uv tool install nox==2026.12.24
 
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
@@ -87,7 +87,7 @@ jobs:
 
       - name: Install nox
         # renovate: datasource=pypi depName=nox
-        run: uv tool install nox==2026.10.20
+        run: uv tool install nox==2026.12.24
 
       - name: Set up Python 3.11
         run: uv python install 3.11
@@ -128,7 +128,7 @@ jobs:
 
       - name: Install nox
         # renovate: datasource=pypi depName=nox
-        run: uv tool install nox==2026.10.20
+        run: uv tool install nox==2026.12.24
 
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
@@ -184,7 +184,7 @@ jobs:
 
       - name: Install nox
         # renovate: datasource=pypi depName=nox
-        run: uv tool install nox==2026.10.20
+        run: uv tool install nox==2026.12.24
 
       - name: Set up Python
         # Pin the newest supported Python: a bare `uv python install` takes the newest
@@ -217,7 +217,7 @@ jobs:
 
       - name: Install nox
         # renovate: datasource=pypi depName=nox
-        run: uv tool install nox==2026.10.20
+        run: uv tool install nox==2026.12.24
 
       - name: Set up Python
         run: uv python install 3.11
@@ -247,7 +247,7 @@ jobs:
 
       - name: Install nox
         # renovate: datasource=pypi depName=nox
-        run: uv tool install nox==2026.10.20
+        run: uv tool install nox==2026.12.24
 
       - name: Set up Python
         run: uv python install 3.11
