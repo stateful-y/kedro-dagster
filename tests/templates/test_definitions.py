@@ -74,6 +74,8 @@ def _wraps_executor_with_kedro_hooks(module: ast.Module) -> bool:
                     and isinstance(value, ast.Call)
                     and isinstance(value.func, ast.Name)
                     and value.func.id == "with_kedro_hooks"
+                    and len(value.args) == 2
+                    and ast.unparse(value.args[1]) == "dagster_code_location.kedro_jobs"
                 ):
                     return True
     return False
@@ -87,4 +89,6 @@ def test_definitions_template_ast_structure():
     assert _has_translator_assignment(tree), "Template should assign a 'translator' variable"
     assert _calls_to_dagster(tree), "Template should call translator.to_dagster()"
     assert _builds_dg_definitions(tree), "Template should build a dg.Definitions from translator output"
-    assert _wraps_executor_with_kedro_hooks(tree), "Template should pass `executor=with_kedro_hooks(...)`"
+    assert _wraps_executor_with_kedro_hooks(tree), (
+        "Template should pass `executor=with_kedro_hooks(..., dagster_code_location.kedro_jobs)`"
+    )

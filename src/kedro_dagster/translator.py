@@ -5,7 +5,7 @@ into a Dagster code location composed of assets, jobs, resources, schedules
 and loggers. It bootstraps the Kedro session, loads configuration,
 translates the catalog and nodes, and wires the resulting definitions together."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from logging import getLogger
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,6 +19,7 @@ from kedro_dagster.dagster import (
     LoggerCreator,
     ScheduleCreator,
 )
+from kedro_dagster.execution import KedroJob
 from kedro_dagster.factory import expand_job_factories
 from kedro_dagster.kedro import KedroRunTranslator
 from kedro_dagster.nodes import NodeTranslator
@@ -59,6 +60,10 @@ class DagsterCodeLocation:
         keep working.
     named_loggers : dict[str, LoggerDefinition]
         Dictionary of named Dagster loggers.
+    kedro_jobs : dict[str, KedroJob]
+        Kedro data of each job, by Dagster job name. Pass it to
+        `kedro_dagster.execution.with_kedro_hooks` and
+        `kedro_dagster.execution.execute_in_process`.
 
     See Also
     --------
@@ -73,6 +78,7 @@ class DagsterCodeLocation:
     named_schedules: dict[str, dg.ScheduleDefinition]
     named_sensors: dict[str, dg.SensorDefinition]
     named_loggers: dict[str, dg.LoggerDefinition]
+    kedro_jobs: dict[str, KedroJob] = field(default_factory=dict)
 
 
 class KedroProjectTranslator:
@@ -310,4 +316,5 @@ class KedroProjectTranslator:
             named_schedules=named_schedules,
             named_sensors={},
             named_loggers=named_loggers,
+            kedro_jobs=self.pipeline_translator.kedro_jobs,
         )

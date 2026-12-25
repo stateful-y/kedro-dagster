@@ -45,7 +45,11 @@ execution plan of the run.
   `dagster_run_id`, the ID of the Dagster run.
 
 The executor of a job fires these hooks only when it is wrapped with
-[`with_kedro_hooks`](../api/generated/kedro_dagster.execution.with_kedro_hooks.md):
+[`with_kedro_hooks`](../api/generated/kedro_dagster.execution.with_kedro_hooks.md).
+The wrapper takes the Kedro data of the jobs (the run params, the pipeline,
+the hook manager and the catalog of each job), which
+`KedroProjectTranslator.to_dagster()` returns as
+`dagster_code_location.kedro_jobs`:
 
 - A job with an `executor` in `dagster.yml` gets a wrapped executor at
   translation time.
@@ -55,14 +59,15 @@ The executor of a job fires these hooks only when it is wrapped with
 ```python
 defs = dg.Definitions(
     ...,
-    executor=with_kedro_hooks(default_executor),
+    executor=with_kedro_hooks(default_executor, dagster_code_location.kedro_jobs),
 )
 ```
 
 `JobDefinition.execute_in_process()` always replaces the job executor with
 Dagster's in-process executor, so the wrapper does not run there. Use
-[`kedro_dagster.execute_in_process(job)`](../api/generated/kedro_dagster.execution.execute_in_process.md)
-instead. It takes the same arguments and fires the same hooks around the run.
+[`kedro_dagster.execute_in_process(job, dagster_code_location.kedro_jobs)`](../api/generated/kedro_dagster.execution.execute_in_process.md)
+instead. It takes the same arguments, after the mapping of Kedro jobs, and
+fires the same hooks around the run.
 
 Each run whose pipeline hooks fired gets the run tag
 `kedro_dagster/pipeline_hooks`. A node op checks this tag and fails with an
@@ -123,10 +128,12 @@ which does not hold the state that hooks such as kedro-mlflow keep in the run
 process. These ops and the sensor are removed. To upgrade:
 
 1. In `definitions.py`, wrap the executor passed to `dg.Definitions` with
-   `with_kedro_hooks` (import it from `kedro_dagster`). Without it, the node
+   `with_kedro_hooks(executor, dagster_code_location.kedro_jobs)` (import
+   `with_kedro_hooks` from `kedro_dagster`). Without it, the node
    ops of jobs that have no `executor` in `dagster.yml` fail.
 2. Replace `job.execute_in_process()` with
-   `kedro_dagster.execute_in_process(job)` for jobs built by Kedro-Dagster,
+   `kedro_dagster.execute_in_process(job, dagster_code_location.kedro_jobs)`
+   for jobs built by Kedro-Dagster,
    for example in tests.
 3. Remove references to the removed ops and to `on_pipeline_error_sensor`,
    for example in op selections, run status sensors or alerts.

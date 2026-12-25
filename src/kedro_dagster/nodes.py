@@ -21,7 +21,7 @@ from kedro.pipeline import Pipeline
 from pydantic import BaseModel, ConfigDict
 
 from kedro_dagster.constants import NOTHING_OUTPUT
-from kedro_dagster.execution import _check_pipeline_hooks_ran
+from kedro_dagster.execution import check_pipeline_hooks_ran
 from kedro_dagster.utils import (
     _create_pydantic_model_from_dict,
     _get_node_group_name,
@@ -449,7 +449,7 @@ class NodeTranslator:
                 Node outputs as a single value, tuple, or ``None`` when
                 no outputs.
             """
-            _check_pipeline_hooks_ran(context)
+            check_pipeline_hooks_ran(context)
             context.log.info(f"Running node `{node.name}` in graph. Dagster run_id = {context.run_id}")
             config_values = config.model_dump()  # type: ignore[attr-defined]
 

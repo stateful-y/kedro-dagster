@@ -14,7 +14,7 @@ from kedro.framework.startup import bootstrap_project
 from kedro_dagster.catalog import CatalogTranslator
 from kedro_dagster.config import LoggerOptions, PipelineOptions, get_dagster_config
 from kedro_dagster.dagster import ExecutorCreator, LoggerCreator
-from kedro_dagster.execution import _KEDRO_JOBS, with_kedro_hooks
+from kedro_dagster.execution import with_kedro_hooks
 from kedro_dagster.nodes import NodeTranslator
 from kedro_dagster.pipelines import PipelineTranslator
 
@@ -86,10 +86,10 @@ def test_pipeline_translator_to_dagster_with_executor(env, request):
     # The configured executor is wrapped so that it fires the pipeline hooks
     executor_def = jobs["default"].executor_def
     assert executor_def.name == "in_process"
-    assert with_kedro_hooks(executor_def) is executor_def
+    assert with_kedro_hooks(executor_def, {}) is executor_def
 
-    # The job is registered for the executor wrapper
-    registered = _KEDRO_JOBS[jobs["default"].name]
+    # The translator keeps the Kedro data of the job for the executor wrapper
+    registered = pipeline_translator.kedro_jobs[jobs["default"].name]
     assert registered.hook_manager is context._hook_manager
     assert registered.catalog is pipeline_translator._catalog
     assert registered.kedro_run.pipeline_name == "__default__"

@@ -25,7 +25,7 @@ def _skip_pipeline_hooks_check(mocker):
     These tests call node ops directly with `dg.build_op_context`, outside a
     Dagster run, so no executor fires the pipeline hooks.
     """
-    mocker.patch("kedro_dagster.nodes._check_pipeline_hooks_ran")
+    mocker.patch("kedro_dagster.nodes.check_pipeline_hooks_ran")
 
 
 @pytest.fixture

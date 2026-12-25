@@ -19,13 +19,12 @@ from dagster._core.execution.retries import RetryMode
 
 import kedro_dagster
 from kedro_dagster.execution import (
-    _KEDRO_JOBS,
     PIPELINE_HOOKS_NOT_RUN_MESSAGE,
     PIPELINE_HOOKS_TAG,
-    _check_pipeline_hooks_ran,
+    KedroJob,
     _error_info_to_exception,
-    _KedroJob,
     _KedroPipelineHooksExecutor,
+    check_pipeline_hooks_ran,
     execute_in_process,
     with_kedro_hooks,
 )
@@ -158,7 +157,7 @@ def hooks_project(project_scenario_factory, tmp_path):
 def _write_defs(
     project_path: Path,
     tmp_path: Path,
-    executor: str = "with_kedro_hooks(dg.in_process_executor)",
+    executor: str = "with_kedro_hooks(dg.in_process_executor, location.kedro_jobs)",
     disable_plugins: bool = True,
 ) -> SimpleNamespace:
     record_file = tmp_path / "hooks.jsonl"
@@ -178,6 +177,14 @@ def _write_defs(
         record_file=record_file,
         repo=ReconstructableRepository.for_file(str(defs_file), "defs"),
     )
+
+
+def _load(project):
+    """Load the definitions file and return its definitions and its Kedro jobs."""
+    definitions = project.repo.get_definition()
+    module = sys.modules[project.defs_file.stem]
+    assert Path(module.__file__) == project.defs_file
+    return definitions, module.location.kedro_jobs
 
 
 def _records(project) -> list[dict]:
@@ -271,9 +278,8 @@ class TestExecutorWrapper:
 
     def test_run_config_override_of_kedro_run_reaches_run_params(self, hooks_project, instance):
         """Run config of the `kedro_run` resource overrides the run params given to the hooks."""
-        # Loading the definitions registers the jobs in this process.
-        hooks_project.repo.get_definition()
-        kedro_run = _KEDRO_JOBS["base__ok"].kedro_run
+        _, kedro_jobs = _load(hooks_project)
+        kedro_run = kedro_jobs["base__ok"].kedro_run
 
         run_config = {"resources": {"kedro_run": {"config": {**kedro_run.run_params, "runner": "overridden"}}}}
         result = _execute_job(hooks_project, "ok", instance, run_config=run_config)
@@ -315,7 +321,7 @@ _recording_in_process_executor = dg.ExecutorDefinition(
 )
 
 
-@dg.job(executor_def=with_kedro_hooks(_recording_in_process_executor.configured({"retries": {"disabled": {}}})))
+@dg.job(executor_def=with_kedro_hooks(_recording_in_process_executor.configured({"retries": {"disabled": {}}}), {}))
 def configured_executor_job():
     noop()
 
@@ -340,7 +346,7 @@ class TestWithKedroHooks:
     def test_keeps_name_schema_and_requirements(self):
         """The wrapped definition keeps the name, config schema and requirements of the inner one."""
         inner = dg.multiprocess_executor.configured({"max_concurrent": 3})
-        wrapped = with_kedro_hooks(inner)
+        wrapped = with_kedro_hooks(inner, {})
 
         assert wrapped.name == inner.name
         assert wrapped.config_schema is inner.config_schema
@@ -348,14 +354,14 @@ class TestWithKedroHooks:
 
     def test_wrapping_twice_returns_the_same_definition(self):
         """Wrapping is idempotent."""
-        wrapped = with_kedro_hooks(dg.in_process_executor)
+        wrapped = with_kedro_hooks(dg.in_process_executor, {})
 
-        assert with_kedro_hooks(wrapped) is wrapped
+        assert with_kedro_hooks(wrapped, {}) is wrapped
 
     def test_configured_wrapped_definition_is_not_wrapped_twice(self):
         """`.configured()` on a wrapped definition, then wrapped again, gives one hooks executor."""
         inner = dg.ExecutorDefinition(name="dummy", executor_creation_fn=lambda init_context: _DummyExecutor())
-        rewrapped = with_kedro_hooks(with_kedro_hooks(inner).configured({}))
+        rewrapped = with_kedro_hooks(with_kedro_hooks(inner, {}).configured({}), {})
 
         executor = rewrapped.executor_creation_fn(None)
 
@@ -366,7 +372,7 @@ class TestWithKedroHooks:
     def test_raises_without_executor_creation_function(self):
         """An executor definition without a creation function cannot be wrapped."""
         with pytest.raises(ValueError, match="has no executor creation function"):
-            with_kedro_hooks(dg.ExecutorDefinition(name="empty"))
+            with_kedro_hooks(dg.ExecutorDefinition(name="empty"), {})
 
     def test_configured_executor_keeps_its_config(self, instance):
         """Settings applied with `.configured()` reach the inner executor through the wrapper."""
@@ -378,9 +384,7 @@ class TestWithKedroHooks:
         assert _SEEN_EXECUTOR_CONFIGS[-1]["retries"] == {"disabled": {}}
 
     def test_unregistered_job_runs_without_hooks(self, instance):
-        """A job that kedro-dagster did not build runs through the inner executor without the run tag."""
-        assert configured_executor_job.name not in _KEDRO_JOBS
-
+        """A job that is not in the mapping of Kedro jobs runs through the inner executor without the run tag."""
         result = dg.execute_job(dg.reconstructable(configured_executor_job), instance=instance)
 
         assert result.success
@@ -392,9 +396,10 @@ class TestExecuteInProcess:
 
     def test_success_fires_before_and_after_pipeline_run(self, hooks_project, instance):
         """A passing job fires `before_pipeline_run` and `after_pipeline_run` around the nodes."""
-        job = hooks_project.repo.get_definition().get_job("base__ok")
+        definitions, kedro_jobs = _load(hooks_project)
+        job = definitions.get_job("base__ok")
 
-        result = execute_in_process(job, instance=instance)
+        result = execute_in_process(job, kedro_jobs, instance=instance)
 
         assert result.success
         assert _hooks(hooks_project) == [
@@ -409,10 +414,11 @@ class TestExecuteInProcess:
 
     def test_keeps_given_run_id_and_tags(self, hooks_project, instance):
         """The given run ID and tags are kept, and the hooks tag is added."""
-        job = hooks_project.repo.get_definition().get_job("base__ok")
+        definitions, kedro_jobs = _load(hooks_project)
+        job = definitions.get_job("base__ok")
         run_id = "7b3c7e5c-0d77-4a8a-9d55-1d1c8d6c1f5e"
 
-        result = execute_in_process(job, instance=instance, run_id=run_id, tags={"team": "data"})
+        result = execute_in_process(job, kedro_jobs, instance=instance, run_id=run_id, tags={"team": "data"})
 
         assert result.run_id == run_id
         assert _records(hooks_project)[0]["dagster_run_id"] == run_id
@@ -421,45 +427,49 @@ class TestExecuteInProcess:
 
     def test_run_config_override_of_kedro_run_reaches_run_params(self, hooks_project, instance):
         """Run config of the `kedro_run` resource overrides the run params given to the hooks."""
-        job = hooks_project.repo.get_definition().get_job("base__ok")
-        kedro_run = _KEDRO_JOBS["base__ok"].kedro_run
+        definitions, kedro_jobs = _load(hooks_project)
+        job = definitions.get_job("base__ok")
+        kedro_run = kedro_jobs["base__ok"].kedro_run
 
         run_config = {"resources": {"kedro_run": {"config": {**kedro_run.run_params, "runner": "overridden"}}}}
-        result = execute_in_process(job, instance=instance, run_config=run_config)
+        result = execute_in_process(job, kedro_jobs, instance=instance, run_config=run_config)
 
         assert result.success
         assert _records(hooks_project)[0]["runner"] == "overridden"
 
     def test_run_config_object_override_of_kedro_run_reaches_run_params(self, hooks_project, instance):
         """A `dg.RunConfig` that configures the `kedro_run` resource overrides the run params given to the hooks."""
-        job = hooks_project.repo.get_definition().get_job("base__ok")
-        kedro_run = _KEDRO_JOBS["base__ok"].kedro_run
+        definitions, kedro_jobs = _load(hooks_project)
+        job = definitions.get_job("base__ok")
+        kedro_run = kedro_jobs["base__ok"].kedro_run
 
         run_config = dg.RunConfig(
             resources={"kedro_run": {"config": {**kedro_run.run_params, "runner": "from_object"}}}
         )
-        result = execute_in_process(job, instance=instance, run_config=run_config)
+        result = execute_in_process(job, kedro_jobs, instance=instance, run_config=run_config)
 
         assert result.success
         assert _records(hooks_project)[0]["runner"] == "from_object"
 
     def test_resources_override_of_kedro_run_reaches_run_params(self, hooks_project, instance):
         """A `kedro_run` resource passed in `resources` replaces the job's one in the run params given to the hooks."""
-        job = hooks_project.repo.get_definition().get_job("base__ok")
-        kedro_run = _KEDRO_JOBS["base__ok"].kedro_run
+        definitions, kedro_jobs = _load(hooks_project)
+        job = definitions.get_job("base__ok")
+        kedro_run = kedro_jobs["base__ok"].kedro_run
 
         override = type(kedro_run)(**{**kedro_run.run_params, "runner": "from_resources"})
-        result = execute_in_process(job, instance=instance, resources={"kedro_run": override})
+        result = execute_in_process(job, kedro_jobs, instance=instance, resources={"kedro_run": override})
 
         assert result.success
         assert _records(hooks_project)[0]["runner"] == "from_resources"
 
     def test_failure_raises_and_fires_on_pipeline_error(self, hooks_project, instance):
         """With `raise_on_error=True`, the node error is raised after `on_pipeline_error` fired with it."""
-        job = hooks_project.repo.get_definition().get_job("base__failing")
+        definitions, kedro_jobs = _load(hooks_project)
+        job = definitions.get_job("base__failing")
 
         with pytest.raises(ValueError, match="node failed on purpose"):
-            execute_in_process(job, instance=instance)
+            execute_in_process(job, kedro_jobs, instance=instance)
 
         assert [hook for hook in _hooks(hooks_project) if "pipeline" in hook] == [
             "before_pipeline_run",
@@ -471,9 +481,10 @@ class TestExecuteInProcess:
 
     def test_failure_without_raise_fires_on_pipeline_error(self, hooks_project, instance):
         """With `raise_on_error=False`, the result is returned and `on_pipeline_error` gets the node error."""
-        job = hooks_project.repo.get_definition().get_job("base__failing")
+        definitions, kedro_jobs = _load(hooks_project)
+        job = definitions.get_job("base__failing")
 
-        result = execute_in_process(job, instance=instance, raise_on_error=False)
+        result = execute_in_process(job, kedro_jobs, instance=instance, raise_on_error=False)
 
         assert not result.success
         assert [hook for hook in _hooks(hooks_project) if "pipeline" in hook] == [
@@ -495,8 +506,8 @@ class TestExecuteInProcess:
         assert _hooks(hooks_project) == []
 
     def test_unregistered_job_runs_without_hooks(self, instance):
-        """A job that kedro-dagster did not build is executed as is."""
-        result = execute_in_process(configured_executor_job, instance=instance)
+        """A job that is not in the mapping of Kedro jobs is executed as is."""
+        result = execute_in_process(configured_executor_job, {}, instance=instance)
 
         assert result.success
         assert PIPELINE_HOOKS_TAG not in result.dagster_run.tags
@@ -508,7 +519,8 @@ class TestExecuteInProcess:
         helper, to its docstring and to the forwarded arguments.
         """
         dagster_params = list(inspect.signature(dg.JobDefinition.execute_in_process).parameters)[1:]
-        helper_params = list(inspect.signature(execute_in_process).parameters)[1:]
+        # The helper's own parameters are the job and the mapping of Kedro jobs.
+        helper_params = list(inspect.signature(execute_in_process).parameters)[2:]
 
         assert helper_params == dagster_params
 
@@ -531,6 +543,7 @@ class _RecordingHook:
     def __init__(self):
         self.calls = []
         self.before_error = None
+        self.kedro_jobs = {}
 
     def before_pipeline_run(self, **kwargs):
         self.calls.append(("before_pipeline_run", kwargs))
@@ -574,15 +587,11 @@ class TestExecutorWrapperErrors:
     @pytest.fixture
     def hook(self, monkeypatch):
         recording_hook = _RecordingHook()
-        monkeypatch.setitem(
-            _KEDRO_JOBS,
-            "fake_job",
-            _KedroJob(
-                kedro_run=_FakeKedroRun(),
-                pipeline="pipeline",
-                hook_manager=SimpleNamespace(hook=recording_hook),
-                catalog="catalog",
-            ),
+        recording_hook.kedro_jobs["fake_job"] = KedroJob(
+            kedro_run=_FakeKedroRun(),
+            pipeline="pipeline",
+            hook_manager=SimpleNamespace(hook=recording_hook),
+            catalog="catalog",
         )
         return recording_hook
 
@@ -598,7 +607,9 @@ class TestExecutorWrapperErrors:
     def test_error_of_the_inner_executor_fires_on_pipeline_error_and_is_raised(self, hook):
         """An error raised by the inner executor reaches `on_pipeline_error`, then propagates."""
         error = RuntimeError("executor broke")
-        executor = _KedroPipelineHooksExecutor(_ScriptedExecutor([SimpleNamespace(is_step_failure=False)], error))
+        executor = _KedroPipelineHooksExecutor(
+            _ScriptedExecutor([SimpleNamespace(is_step_failure=False)], error), hook.kedro_jobs
+        )
 
         with pytest.raises(RuntimeError, match="executor broke"):
             list(executor.execute(self._plan_context(), None))
@@ -610,7 +621,7 @@ class TestExecutorWrapperErrors:
         """Closing the event stream, as Dagster does on run termination, fires `on_pipeline_error` once."""
         events = [SimpleNamespace(is_step_failure=False), SimpleNamespace(is_step_failure=False)]
         plan_context = self._plan_context()
-        stream = _KedroPipelineHooksExecutor(_ScriptedExecutor(events)).execute(plan_context, None)
+        stream = _KedroPipelineHooksExecutor(_ScriptedExecutor(events), hook.kedro_jobs).execute(plan_context, None)
 
         assert next(stream) is events[0]
         stream.close()
@@ -619,11 +630,32 @@ class TestExecutorWrapperErrors:
         assert isinstance(hook.calls[1][1]["error"], GeneratorExit)
         assert plan_context.added_tags == [{PIPELINE_HOOKS_TAG: "true"}]
 
+    def test_executor_reads_only_the_mapping_it_was_given(self, hook):
+        """Two wrappers with different mappings of Kedro jobs do not see each other's jobs."""
+        other_hook = _RecordingHook()
+        other_jobs = {"other_job": KedroJob(_FakeKedroRun(), "pipeline", SimpleNamespace(hook=other_hook), "catalog")}
+        plan_context = self._plan_context()
+
+        list(_KedroPipelineHooksExecutor(_ScriptedExecutor([]), other_jobs).execute(plan_context, None))
+
+        assert hook.calls == []
+        assert other_hook.calls == []
+        assert plan_context.added_tags == []
+
+        list(_KedroPipelineHooksExecutor(_ScriptedExecutor([]), hook.kedro_jobs).execute(self._plan_context(), None))
+
+        assert [name for name, _ in hook.calls] == ["before_pipeline_run", "after_pipeline_run"]
+        assert other_hook.calls == []
+
     def test_step_failure_without_error_gives_a_runtime_error(self, hook):
         """A step failure event without a serialized error gives a `RuntimeError` with the event message."""
         failure = _step_failure("step stopped")
 
-        list(_KedroPipelineHooksExecutor(_ScriptedExecutor([failure])).execute(self._plan_context(), None))
+        list(
+            _KedroPipelineHooksExecutor(_ScriptedExecutor([failure]), hook.kedro_jobs).execute(
+                self._plan_context(), None
+            )
+        )
 
         error = hook.calls[-1][1]["error"]
         assert hook.calls[-1][0] == "on_pipeline_error"
@@ -635,7 +667,7 @@ class TestExecutorWrapperErrors:
         result = SimpleNamespace(success=False, all_events=[], run_id="run-123")
         job = SimpleNamespace(name="fake_job", execute_in_process=lambda **kwargs: result)
 
-        assert execute_in_process(job, raise_on_error=False) is result
+        assert execute_in_process(job, hook.kedro_jobs, raise_on_error=False) is result
 
         error = hook.calls[-1][1]["error"]
         assert type(error) is RuntimeError
@@ -645,7 +677,11 @@ class TestExecutorWrapperErrors:
         """When several steps fail, `on_pipeline_error` fires once, with the error of the first failure."""
         failures = [_step_failure("first step stopped"), _step_failure("second step stopped")]
 
-        list(_KedroPipelineHooksExecutor(_ScriptedExecutor(failures)).execute(self._plan_context(), None))
+        list(
+            _KedroPipelineHooksExecutor(_ScriptedExecutor(failures), hook.kedro_jobs).execute(
+                self._plan_context(), None
+            )
+        )
 
         assert [name for name, _ in hook.calls] == ["before_pipeline_run", "on_pipeline_error"]
         assert str(hook.calls[1][1]["error"]) == "first step stopped"
@@ -656,7 +692,7 @@ class TestExecutorWrapperErrors:
         result = SimpleNamespace(success=False, all_events=failures, run_id="run-123")
         job = SimpleNamespace(name="fake_job", execute_in_process=lambda **kwargs: result)
 
-        execute_in_process(job, raise_on_error=False)
+        execute_in_process(job, hook.kedro_jobs, raise_on_error=False)
 
         assert [name for name, _ in hook.calls] == ["before_pipeline_run", "on_pipeline_error"]
         assert str(hook.calls[1][1]["error"]) == "first step stopped"
@@ -668,7 +704,7 @@ class TestExecutorWrapperErrors:
         plan_context = self._plan_context()
 
         with pytest.raises(RuntimeError, match="before hook broke"):
-            list(_KedroPipelineHooksExecutor(inner).execute(plan_context, None))
+            list(_KedroPipelineHooksExecutor(inner, hook.kedro_jobs).execute(plan_context, None))
 
         assert [name for name, _ in hook.calls] == ["before_pipeline_run"]
         assert not inner.started
@@ -681,7 +717,7 @@ class TestExecutorWrapperErrors:
         job = SimpleNamespace(name="fake_job", execute_in_process=lambda **kwargs: calls.append(kwargs))
 
         with pytest.raises(RuntimeError, match="before hook broke"):
-            execute_in_process(job)
+            execute_in_process(job, hook.kedro_jobs)
 
         assert [name for name, _ in hook.calls] == ["before_pipeline_run"]
         assert calls == []
@@ -712,7 +748,7 @@ class TestExecutorWrapperErrors:
             "resources": {"other": "resource"},
         }
 
-        assert execute_in_process(job, **arguments) is result
+        assert execute_in_process(job, hook.kedro_jobs, **arguments) is result
 
         expected = {**arguments}
         if registered:
@@ -729,17 +765,17 @@ class TestPipelineHooksCheck:
 
     def test_passes_when_the_tag_is_set(self, instance):
         """No error when the run has the hooks tag."""
-        _check_pipeline_hooks_ran(self._context(instance, {PIPELINE_HOOKS_TAG: "true"}))
+        check_pipeline_hooks_ran(self._context(instance, {PIPELINE_HOOKS_TAG: "true"}))
 
     def test_raises_when_the_tag_is_missing(self, instance):
         """A run without the hooks tag fails the check."""
         with pytest.raises(RuntimeError, match="did not run"):
-            _check_pipeline_hooks_ran(self._context(instance, {}))
+            check_pipeline_hooks_ran(self._context(instance, {}))
 
     def test_raises_when_the_run_is_unknown(self, instance):
         """A run ID that the instance does not know fails the check."""
         with pytest.raises(RuntimeError, match="did not run"):
-            _check_pipeline_hooks_ran(SimpleNamespace(instance=instance, run_id="unknown"))
+            check_pipeline_hooks_ran(SimpleNamespace(instance=instance, run_id="unknown"))
 
 
 class TestErrorInfoToException:
@@ -837,8 +873,9 @@ class TestKedroMlflowRegression:
             if path == "executor":
                 result = _execute_job(mlflow_project, job_name, instance)
             else:
-                job = mlflow_project.repo.get_definition().get_job(f"base__{job_name}")
-                result = execute_in_process(job, instance=instance, raise_on_error=False)
+                definitions, kedro_jobs = _load(mlflow_project)
+                job = definitions.get_job(f"base__{job_name}")
+                result = execute_in_process(job, kedro_jobs, instance=instance, raise_on_error=False)
         finally:
             # Do not leave an MLflow run active for the next test.
             while mlflow.active_run() is not None:

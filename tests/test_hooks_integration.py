@@ -190,7 +190,7 @@ class TestHooksEndToEnd:
         )
         jobs = pipeline_translator.to_dagster()
 
-        result = execute_in_process(jobs["default"])
+        result = execute_in_process(jobs["default"], pipeline_translator.kedro_jobs)
         assert result.success
 
         assert hooks.after_catalog_created_calls >= 1

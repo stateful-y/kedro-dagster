@@ -426,7 +426,7 @@ class TestNodeOpReturnValue:
     def test_returns_none_value_or_tuple(self, mocker, func, outputs, expected):
         """No output gives `None`, one output its value, and several outputs a tuple in output order."""
         # The op is called directly, outside a Dagster run, so no executor fires the pipeline hooks.
-        mocker.patch("kedro_dagster.nodes._check_pipeline_hooks_ran")
+        mocker.patch("kedro_dagster.nodes.check_pipeline_hooks_ran")
         mocker.patch("kedro_dagster.nodes._get_node_group_name", return_value="test_pipeline")
         pipeline = Pipeline([node(func=func, inputs="input_data", outputs=outputs, name="test_node")])
         catalog = DataCatalog(

@@ -11,14 +11,17 @@ This guide shows you how to configure different execution backends for your Dags
 
 Executors are defined in `conf/<env>/dagster.yml` under the `executors` key. Each job references an executor by name. If no executor is specified, the job uses the executor passed to `dg.Definitions` in `definitions.py`.
 
-Kedro pipeline hooks (`before_pipeline_run`, `after_pipeline_run`, `on_pipeline_error`) fire from the executor. Executors defined in `dagster.yml` are wrapped with [`with_kedro_hooks`](../api/generated/kedro_dagster.execution.with_kedro_hooks.md) automatically. If you change the executor passed to `dg.Definitions`, keep it wrapped:
+Kedro pipeline hooks (`before_pipeline_run`, `after_pipeline_run`, `on_pipeline_error`) fire from the executor. Executors defined in `dagster.yml` are wrapped with [`with_kedro_hooks`](../api/generated/kedro_dagster.execution.with_kedro_hooks.md) automatically. If you change the executor passed to `dg.Definitions`, keep it wrapped, with the Kedro data of the jobs from the code location:
 
 ```python
 from kedro_dagster import with_kedro_hooks
 
 defs = dg.Definitions(
     ...,
-    executor=with_kedro_hooks(dg.multiprocess_executor.configured({"max_concurrent": 4})),
+    executor=with_kedro_hooks(
+        dg.multiprocess_executor.configured({"max_concurrent": 4}),
+        dagster_code_location.kedro_jobs,
+    ),
 )
 ```
 

@@ -37,6 +37,7 @@ defs = dg.Definitions(
     sensors=list(dagster_code_location.named_sensors.values()),
     loggers=default_loggers,
     # Kedro pipeline hooks fire from the executor. Jobs without an executor in
-    # dagster.yml use this one, so it is wrapped with `with_kedro_hooks`.
-    executor=with_kedro_hooks(default_executor),
+    # dagster.yml use this one, so it is wrapped with `with_kedro_hooks`, which
+    # reads the Kedro data of the jobs from the code location.
+    executor=with_kedro_hooks(default_executor, dagster_code_location.kedro_jobs),
 )

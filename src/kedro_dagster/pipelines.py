@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import dagster as dg
 from kedro.pipeline import Pipeline
 
-from kedro_dagster.execution import _KEDRO_JOBS, _KedroJob, with_kedro_hooks
+from kedro_dagster.execution import KedroJob, with_kedro_hooks
 from kedro_dagster.kedro import KedroRunTranslator
 from kedro_dagster.utils import (
     _is_param_name,
@@ -89,6 +89,12 @@ class PipelineTranslator:
     enable_mlflow : bool
         Whether MLflow integration is enabled.
 
+    Attributes
+    ----------
+    kedro_jobs : dict[str, KedroJob]
+        Kedro data of each job built, by Dagster job name. The executors
+        that this translator wraps read it.
+
     See Also
     --------
     `kedro_dagster.translator.KedroProjectTranslator` :
@@ -127,6 +133,7 @@ class PipelineTranslator:
         self._named_executors = named_executors
         self._named_loggers = named_loggers
         self._enable_mlflow = enable_mlflow
+        self.kedro_jobs: dict[str, KedroJob] = {}
 
     def _enumerate_partition_keys(self, partitions_def: dg.PartitionsDefinition | None) -> list[str]:
         """Enumerate partition keys for an asset.
@@ -279,9 +286,9 @@ class PipelineTranslator:
             Name of the job.
         executor_def : ExecutorDefinition or None, optional
             Executor definition. It is wrapped with
-            `kedro_dagster.execution.with_kedro_hooks` so that the job fires
-            the Kedro pipeline hooks. ``None`` lets the job use the executor
-            of ``dg.Definitions``.
+            `kedro_dagster.execution.with_kedro_hooks` and ``kedro_jobs`` so
+            that the job fires the Kedro pipeline hooks. ``None`` lets the
+            job use the executor of ``dg.Definitions``.
         logger_defs : dict[str, LoggerDefinition] or None, optional
             Logger definitions.
         loggers_config : dict[str, Any] or None, optional
@@ -414,7 +421,7 @@ class PipelineTranslator:
         # A job without an executor uses the executor passed to `dg.Definitions`,
         # which `definitions.py` wraps with `with_kedro_hooks`.
         if executor_def is not None:
-            executor_def = with_kedro_hooks(executor_def)
+            executor_def = with_kedro_hooks(executor_def, self.kedro_jobs)
 
         job = pipeline_graph.to_job(
             name=f"{self._env}__{job_name}",
@@ -424,7 +431,7 @@ class PipelineTranslator:
             config=loggers_config,
         )
 
-        _KEDRO_JOBS[job.name] = _KedroJob(
+        self.kedro_jobs[job.name] = KedroJob(
             kedro_run=kedro_run_resource,
             pipeline=pipeline,
             hook_manager=self._hook_manager,

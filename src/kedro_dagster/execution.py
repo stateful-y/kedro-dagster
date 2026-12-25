@@ -12,6 +12,11 @@ the Dagster run worker, the process that executes the execution plan:
   ``JobDefinition.execute_in_process``, which always replaces the job
   executor with Dagster's in-process executor.
 
+Both take the Kedro data of the jobs, a mapping from Dagster job name to
+`kedro_dagster.execution.KedroJob`. `PipelineTranslator` builds it, and
+``KedroProjectTranslator.to_dagster`` returns it as
+``DagsterCodeLocation.kedro_jobs``.
+
 Both add the run tag ``kedro_dagster/pipeline_hooks``. The node ops of these
 jobs check that tag and fail when it is missing, so that a run never executes
 nodes without its pipeline hooks.
@@ -47,16 +52,21 @@ PIPELINE_HOOKS_TAG = "kedro_dagster/pipeline_hooks"
 PIPELINE_HOOKS_NOT_RUN_MESSAGE = (
     "The Kedro pipeline hooks (`before_pipeline_run`, `after_pipeline_run` and `on_pipeline_error`) "
     "did not run for this Dagster run. kedro-dagster fires them from the executor of the run. "
-    "To fix this, wrap the executor passed to `dg.Definitions` with `kedro_dagster.with_kedro_hooks(...)` "
-    "in `definitions.py`, and call `kedro_dagster.execute_in_process(job)` instead of "
+    "To fix this, wrap the executor passed to `dg.Definitions` with "
+    "`kedro_dagster.with_kedro_hooks(executor, dagster_code_location.kedro_jobs)` in `definitions.py`, "
+    "and call `kedro_dagster.execute_in_process(job, dagster_code_location.kedro_jobs)` instead of "
     "`job.execute_in_process()`."
 )
 """Error message of a node op that runs without its pipeline hooks."""
 
 
 @dataclass(frozen=True)
-class _KedroJob:
+class KedroJob:
     """What the pipeline hooks of a kedro-dagster op job need.
+
+    `kedro_dagster.pipelines.PipelineTranslator` creates one per job it
+    builds. The executor wrapper and `kedro_dagster.execution.execute_in_process`
+    read it.
 
     Attributes
     ----------
@@ -74,17 +84,6 @@ class _KedroJob:
     pipeline: "Pipeline"
     hook_manager: "PluginManager"
     catalog: "CatalogProtocol"
-
-
-# Op jobs built by kedro-dagster, keyed by Dagster job name. `PipelineTranslator`
-# fills it when it builds a job, and the executor and `execute_in_process` read
-# it. A module-level dictionary is enough: Dagster requires job names to be
-# unique within a code location, and each process loads the code location once.
-# Known limit: when a job with the same name is translated again in the same
-# process, for example by two Kedro projects with the same env and pipeline
-# names, the last one is kept. A run of a job missing from it, such as an asset
-# job, executes without pipeline hooks.
-_KEDRO_JOBS: dict[str, _KedroJob] = {}
 
 
 def _error_info_to_exception(error_info: Any) -> Exception:
@@ -139,8 +138,8 @@ class _PipelineHooks:
 
     Parameters
     ----------
-    kedro_job : _KedroJob
-        Registered job.
+    kedro_job : KedroJob
+        Kedro data of the job.
     run_config : Mapping[str, Any] or None
         Run config of the Dagster run. A ``resources.kedro_run`` entry
         overrides the run params, as it does for the ``kedro_run`` resource
@@ -152,12 +151,12 @@ class _PipelineHooks:
         with this tag, so step processes log to the run that kedro-mlflow
         opened.
     kedro_run_def : ConfigurableResource or None, optional
-        ``kedro_run`` resource to use in place of the registered one.
+        ``kedro_run`` resource to use in place of the one of ``kedro_job``.
     """
 
     def __init__(
         self,
-        kedro_job: _KedroJob,
+        kedro_job: KedroJob,
         run_config: Mapping[str, Any] | None,
         dagster_run_id: str,
         kedro_run_def: Any = None,
@@ -259,10 +258,13 @@ class _KedroPipelineHooksExecutor(dg.Executor):
     ----------
     inner : Executor
         Executor that executes the plan.
+    kedro_jobs : Mapping[str, KedroJob]
+        Kedro data of the jobs, by Dagster job name.
     """
 
-    def __init__(self, inner: dg.Executor) -> None:
+    def __init__(self, inner: dg.Executor, kedro_jobs: Mapping[str, KedroJob]) -> None:
         self._inner = inner
+        self._kedro_jobs = kedro_jobs
 
     @property
     def retries(self) -> "RetryMode":
@@ -274,8 +276,8 @@ class _KedroPipelineHooksExecutor(dg.Executor):
     ) -> Iterator["DagsterEvent"]:
         """Execute the plan with the inner executor and fire the pipeline hooks once.
 
-        Runs of jobs that kedro-dagster did not build, such as asset jobs,
-        are executed by the inner executor without hooks.
+        Runs of jobs that are not in the mapping of Kedro jobs, such as asset
+        jobs, are executed by the inner executor without hooks.
 
         Parameters
         ----------
@@ -290,7 +292,7 @@ class _KedroPipelineHooksExecutor(dg.Executor):
             Events of the inner executor.
         """
         dagster_run = plan_context.dagster_run
-        kedro_job = _KEDRO_JOBS.get(dagster_run.job_name)
+        kedro_job = self._kedro_jobs.get(dagster_run.job_name)
         if kedro_job is None:
             yield from self._inner.execute(plan_context, execution_plan)
             return
@@ -308,11 +310,11 @@ class _KedroHooksExecutorDefinition(dg.ExecutorDefinition):
     """Executor definition returned by `kedro_dagster.execution.with_kedro_hooks`."""
 
 
-def with_kedro_hooks(executor_def: dg.ExecutorDefinition) -> dg.ExecutorDefinition:
+def with_kedro_hooks(executor_def: dg.ExecutorDefinition, kedro_jobs: Mapping[str, KedroJob]) -> dg.ExecutorDefinition:
     """Wrap a Dagster executor definition so that it fires the Kedro pipeline hooks.
 
-    For each run of an op job built by kedro-dagster, the wrapped executor
-    fires ``before_pipeline_run`` before the plan executes, then
+    For each run of a job in ``kedro_jobs``, the wrapped executor fires
+    ``before_pipeline_run`` before the plan executes, then
     ``after_pipeline_run`` when every step succeeded or ``on_pipeline_error``
     when a step failed. The hooks fire once per run, in the run worker
     process. Runs of other jobs, such as asset jobs, run without these hooks.
@@ -326,12 +328,17 @@ def with_kedro_hooks(executor_def: dg.ExecutorDefinition) -> dg.ExecutorDefiniti
     executor_def : ExecutorDefinition
         Executor definition to wrap. Settings applied with ``.configured()``
         are kept.
+    kedro_jobs : Mapping[str, KedroJob]
+        Kedro data of the jobs, by Dagster job name, usually
+        ``DagsterCodeLocation.kedro_jobs``. The executor reads it when a run
+        starts, so jobs added to the mapping after wrapping are seen.
 
     Returns
     -------
     ExecutorDefinition
         Executor definition with the same name, config schema and
-        requirements. Wrapping it again returns it unchanged.
+        requirements. Wrapping it again returns it unchanged, with its
+        first mapping of Kedro jobs.
 
     Raises
     ------
@@ -347,10 +354,10 @@ def with_kedro_hooks(executor_def: dg.ExecutorDefinition) -> dg.ExecutorDefiniti
     --------
     >>> import dagster as dg
     >>> from kedro_dagster import with_kedro_hooks
-    >>> executor = with_kedro_hooks(dg.multiprocess_executor.configured({"max_concurrent": 2}))
+    >>> executor = with_kedro_hooks(dg.multiprocess_executor.configured({"max_concurrent": 2}), {})
     >>> executor.name
     'multiprocess'
-    >>> with_kedro_hooks(executor) is executor
+    >>> with_kedro_hooks(executor, {}) is executor
     True
     """
     if isinstance(executor_def, _KedroHooksExecutorDefinition):
@@ -369,7 +376,7 @@ def with_kedro_hooks(executor_def: dg.ExecutorDefinition) -> dg.ExecutorDefiniti
         # whose executor already fires the hooks. Do not wrap that executor twice.
         if isinstance(inner, _KedroPipelineHooksExecutor):
             return inner
-        return _KedroPipelineHooksExecutor(inner)
+        return _KedroPipelineHooksExecutor(inner, kedro_jobs)
 
     return _KedroHooksExecutorDefinition(
         name=executor_def.name,
@@ -384,6 +391,7 @@ def with_kedro_hooks(executor_def: dg.ExecutorDefinition) -> dg.ExecutorDefiniti
 
 def execute_in_process(
     job: dg.JobDefinition,
+    kedro_jobs: Mapping[str, KedroJob],
     *,
     run_config: Mapping[str, Any] | dg.RunConfig | None = None,
     instance: dg.DagsterInstance | None = None,
@@ -403,13 +411,16 @@ def execute_in_process(
     `kedro_dagster.execution.with_kedro_hooks` does not run there. This
     function fires the same hooks around it: ``before_pipeline_run`` before
     the run, then ``after_pipeline_run`` on success or ``on_pipeline_error``
-    on failure. Jobs that kedro-dagster did not build are executed without
+    on failure. Jobs that are not in ``kedro_jobs`` are executed without
     hooks.
 
     Parameters
     ----------
     job : JobDefinition
         Job to execute.
+    kedro_jobs : Mapping[str, KedroJob]
+        Kedro data of the jobs, by Dagster job name, usually
+        ``DagsterCodeLocation.kedro_jobs``.
     run_config : Mapping[str, Any] or RunConfig or None, optional
         Run config of the run.
     instance : DagsterInstance or None, optional
@@ -453,7 +464,7 @@ def execute_in_process(
         "resources": resources,
     }
 
-    kedro_job = _KEDRO_JOBS.get(job.name)
+    kedro_job = kedro_jobs.get(job.name)
     if kedro_job is None:
         return job.execute_in_process(run_id=run_id, tags=tags, **execute_kwargs)
 
@@ -474,7 +485,7 @@ def execute_in_process(
     return result
 
 
-def _check_pipeline_hooks_ran(context: dg.OpExecutionContext) -> None:
+def check_pipeline_hooks_ran(context: dg.OpExecutionContext) -> None:
     """Fail a node op whose run did not fire the Kedro pipeline hooks.
 
     The tag is read from the instance and not from ``context.run``: the

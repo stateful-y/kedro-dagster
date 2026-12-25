@@ -71,7 +71,7 @@ This creates two files:
 --8<-- "src/kedro_dagster/templates/dagster.yml"
 ```
 
-Notice that `definitions.py` does not need editing to get started. It wraps the default executor with `with_kedro_hooks` so that Kedro pipeline hooks fire for jobs that do not set an executor in `dagster.yml`. The `dagster.yml` file is where we configure what Dagster sees.
+Notice that `definitions.py` does not need editing to get started. It wraps the default executor with `with_kedro_hooks`, passing the Kedro data of the jobs from the code location, so that Kedro pipeline hooks fire for jobs that do not set an executor in `dagster.yml`. The `dagster.yml` file is where we configure what Dagster sees.
 
 ## 4. Configure jobs, loggers, executors, and schedules
 
