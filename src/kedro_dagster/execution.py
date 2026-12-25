@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from dagster._core.execution.context.system import PlanOrchestrationContext
     from dagster._core.execution.plan.plan import ExecutionPlan
     from dagster._core.execution.retries import RetryMode
+    from dagster._utils.error import SerializableErrorInfo
     from kedro.io import CatalogProtocol
     from kedro.pipeline import Pipeline
     from pluggy import PluginManager
@@ -86,7 +87,7 @@ class KedroJob:
     catalog: "CatalogProtocol"
 
 
-def _error_info_to_exception(error_info: Any) -> Exception:
+def _error_info_to_exception(error_info: "SerializableErrorInfo") -> Exception:
     """Rebuild an exception from a serialized Dagster error.
 
     Dagster stores the class name and the formatted message of the error, not
@@ -133,7 +134,7 @@ def _step_failure_to_exception(event: "DagsterEvent") -> Exception:
     return _error_info_to_exception(error_info.cause if error_info.cause is not None else error_info)
 
 
-class _PipelineHooks:
+class _KedroPipelineHooks:
     """Fire the pipeline hooks of one run of a kedro-dagster op job.
 
     Parameters
@@ -159,7 +160,7 @@ class _PipelineHooks:
         kedro_job: KedroJob,
         run_config: Mapping[str, Any] | None,
         dagster_run_id: str,
-        kedro_run_def: Any = None,
+        kedro_run_def: dg.ConfigurableResource | None = None,
     ) -> None:
         self._kedro_job = kedro_job
         self._dagster_run_id = dagster_run_id
@@ -297,7 +298,7 @@ class _KedroPipelineHooksExecutor(dg.Executor):
             yield from self._inner.execute(plan_context, execution_plan)
             return
 
-        hooks = _PipelineHooks(kedro_job, dagster_run.run_config, dagster_run.run_id)
+        hooks = _KedroPipelineHooks(kedro_job, dagster_run.run_config, dagster_run.run_id)
         with hooks.around_run():
             plan_context.instance.add_run_tags(dagster_run.run_id, {PIPELINE_HOOKS_TAG: "true"})
             for event in self._inner.execute(plan_context, execution_plan):
@@ -306,7 +307,7 @@ class _KedroPipelineHooksExecutor(dg.Executor):
                 yield event
 
 
-class _KedroHooksExecutorDefinition(dg.ExecutorDefinition):
+class _KedroPipelineHooksExecutorDefinition(dg.ExecutorDefinition):
     """Executor definition returned by `kedro_dagster.execution.with_kedro_hooks`."""
 
 
@@ -360,7 +361,7 @@ def with_kedro_hooks(executor_def: dg.ExecutorDefinition, kedro_jobs: Mapping[st
     >>> with_kedro_hooks(executor, {}) is executor
     True
     """
-    if isinstance(executor_def, _KedroHooksExecutorDefinition):
+    if isinstance(executor_def, _KedroPipelineHooksExecutorDefinition):
         return executor_def
 
     inner_creation_fn = executor_def.executor_creation_fn
@@ -378,7 +379,7 @@ def with_kedro_hooks(executor_def: dg.ExecutorDefinition, kedro_jobs: Mapping[st
             return inner
         return _KedroPipelineHooksExecutor(inner, kedro_jobs)
 
-    return _KedroHooksExecutorDefinition(
+    return _KedroPipelineHooksExecutorDefinition(
         name=executor_def.name,
         # Reusing the schema object keeps the settings of `.configured()`. Dagster accepts
         # a schema object here at runtime, but its type annotation does not list it.
@@ -470,7 +471,7 @@ def execute_in_process(
 
     run_config_dict = run_config.to_config_dict() if isinstance(run_config, dg.RunConfig) else run_config
     run_id = run_id or str(uuid.uuid4())
-    hooks = _PipelineHooks(kedro_job, run_config_dict, run_id, kedro_run_def=(resources or {}).get("kedro_run"))
+    hooks = _KedroPipelineHooks(kedro_job, run_config_dict, run_id, kedro_run_def=(resources or {}).get("kedro_run"))
     with hooks.around_run():
         result = job.execute_in_process(
             run_id=run_id, tags={**(tags or {}), PIPELINE_HOOKS_TAG: "true"}, **execute_kwargs
@@ -503,7 +504,7 @@ def check_pipeline_hooks_ran(context: dg.OpExecutionContext) -> None:
     Raises
     ------
     RuntimeError
-        If the run has no `PIPELINE_HOOKS_TAG` tag.
+        If the run record is not found or has no `PIPELINE_HOOKS_TAG` tag.
     """
     dagster_run = context.instance.get_run_by_id(context.run_id)
     if dagster_run is None or PIPELINE_HOOKS_TAG not in dagster_run.tags:

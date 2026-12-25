@@ -585,7 +585,7 @@ class TestExecutorWrapperErrors:
     """Errors raised while the wrapped executor iterates."""
 
     @pytest.fixture
-    def hook(self, monkeypatch):
+    def hook(self):
         recording_hook = _RecordingHook()
         recording_hook.kedro_jobs["fake_job"] = KedroJob(
             kedro_run=_FakeKedroRun(),

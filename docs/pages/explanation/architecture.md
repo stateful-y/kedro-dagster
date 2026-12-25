@@ -68,9 +68,9 @@ All [Kedro hooks](https://docs.kedro.org/en/stable/extend/hooks/introduction/) a
 
 - **Dataset hooks** (`before_dataset_loaded`, `after_dataset_loaded`, `before_dataset_saved`, `after_dataset_saved`): Called in each Dagster IO manager's `handle_output` and `load_input` methods.
 - **Node hooks** (`before_node_run`, `after_node_run`, `on_node_error`): Wrapped in the corresponding Dagster op.
-- **Context and catalog hooks** (`after_context_created`, `after_catalog_created`): Called by the job executor before the first step of each run, followed by `before_pipeline_run`.
-- **Pipeline completion** (`after_pipeline_run`): Called by the job executor after the last step of a successful run.
-- **Pipeline error** (`on_pipeline_error`): Called by the job executor when a step fails or the run is terminated.
+- **Context and catalog hooks** (`after_context_created`, `after_catalog_created`): Called by the executor before the first step of each run, followed by `before_pipeline_run`.
+- **Pipeline completion** (`after_pipeline_run`): Called by the executor after the last step of a successful run.
+- **Pipeline error** (`on_pipeline_error`): Called by the executor when a step fails or the run is terminated.
 
 The executor fires the pipeline hooks only when it is wrapped with [`with_kedro_hooks`](../api/generated/kedro_dagster.execution.with_kedro_hooks.md). See [Hook Lifecycle](hook-lifecycle.md#pipeline-level-hooks).
 

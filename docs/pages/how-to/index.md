@@ -9,6 +9,7 @@ Practical directions for common tasks. Each guide addresses a specific goal and 
 - **[How to Use Dagster Partitions](use-partitions.md)**: Define partitioned datasets and map partitions across your pipeline.
 - **[How to Use MLflow](use-mlflow.md)**: Track experiments and artifacts with Kedro-MLflow and Dagster.
 - **[How to Deploy to Production](deploy-to-production.md)**: Move from local dev to a production Dagster deployment.
+- **[How to Upgrade from 0.8](upgrade-from-0-8.md)**: Change a 0.8 project for the next major release.
 - **[Troubleshoot](troubleshoot.md)**: Diagnose and resolve common issues.
 - **[Contributing to Kedro-Dagster](contribute.md)**: Development setup, workflow, and project standards.
 

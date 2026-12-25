@@ -25,6 +25,29 @@ Add an `mlflow.yml` to each environment's configuration directory (`conf/<ENV>/m
 
 See the [Example Project](../tutorials/example-project.md#mlflow-integration) for a complete multi-environment MLflow setup with Optuna integration.
 
+## Mark MLflow runs failed when the run worker is killed
+
+When the run worker of a Dagster run is killed without raising, for example by an out-of-memory kill, no pipeline hook fires, and the MLflow run that kedro-mlflow opened stays `RUNNING` (see [Hook Lifecycle](../explanation/hook-lifecycle.md#runs-whose-run-worker-is-killed)). To mark it failed, add a run failure sensor of your own to `dg.Definitions(sensors=[...])` in `definitions.py`:
+
+```python
+import dagster as dg
+import mlflow
+
+
+@dg.run_failure_sensor
+def fail_open_mlflow_runs(context: dg.RunFailureSensorContext) -> None:
+    run_id = context.dagster_run.run_id
+    runs = mlflow.search_runs(
+        filter_string=f"tags.dagster_run_id = '{run_id}' and attributes.status = 'RUNNING'",
+        search_all_experiments=True,
+        output_format="list",
+    )
+    for run in runs:
+        mlflow.MlflowClient().set_terminated(run.info.run_id, status="FAILED")
+```
+
+The sensor runs in the Dagster daemon, so the daemon needs the MLflow tracking URI of the project, for example through `MLFLOW_TRACKING_URI`.
+
 ## See also
 
 - [Concepts](../explanation/concepts.md#mlflow-compatibility): how hook preservation enables MLflow compatibility

@@ -195,7 +195,7 @@ The "Jobs" tab lists the jobs defined in `dagster.yml`, with names prefixed by t
 <figcaption>Job List.</figcaption>
 </figure>
 
-Clicking on `parallel_data_processing` shows the translated pipeline graph. Each op is a Kedro node. Kedro pipeline hooks such as `before_pipeline_run` and `after_pipeline_run` do not appear as ops: the job executor fires them before the first node and after the last one.
+Clicking on `parallel_data_processing` shows the translated pipeline graph. Each op is a Kedro node. Kedro pipeline hooks such as `before_pipeline_run` and `after_pipeline_run` do not appear as ops: the executor fires them before the first node and after the last one.
 
 <figure markdown>
 ![Graph describing the "parallel_data_processing" job](../../assets/getting-started/job_graph_dark.png#only-dark){data-gallery="jobs-dark"}
