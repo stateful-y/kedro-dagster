@@ -352,6 +352,26 @@ class TestWithKedroHooks:
         assert wrapped.config_schema is inner.config_schema
         assert wrapped.get_requirements({}) == inner.get_requirements({})
 
+    @pytest.mark.skipif(
+        not hasattr(dg.Executor, "step_dependency_config"),
+        reason="Dagster 1.10 has no step dependency setting",
+    )
+    def test_keeps_step_dependency_config(self):
+        """The executor created by the wrapped definition keeps the step dependency setting of the inner one."""
+        context = SimpleNamespace(
+            executor_config={
+                "retries": {"enabled": {}},
+                "step_dependency_config": {"require_upstream_step_success": False},
+            }
+        )
+        inner = dg.multiprocess_executor.executor_creation_fn(context)
+
+        executor = with_kedro_hooks(dg.multiprocess_executor, {}).executor_creation_fn(context)
+
+        assert isinstance(executor, _KedroPipelineHooksExecutor)
+        assert executor.step_dependency_config == inner.step_dependency_config
+        assert executor.step_dependency_config.require_upstream_step_success is False
+
     def test_wrapping_twice_returns_the_same_definition(self):
         """Wrapping is idempotent."""
         wrapped = with_kedro_hooks(dg.in_process_executor, {})

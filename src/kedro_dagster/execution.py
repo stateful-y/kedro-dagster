@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from dagster._core.execution.context.system import PlanOrchestrationContext
     from dagster._core.execution.plan.plan import ExecutionPlan
     from dagster._core.execution.retries import RetryMode
+    from dagster._core.execution.step_dependency_config import StepDependencyConfig
     from dagster._utils.error import SerializableErrorInfo
     from kedro.io import CatalogProtocol
     from kedro.pipeline import Pipeline
@@ -271,6 +272,14 @@ class _KedroPipelineHooksExecutor(dg.Executor):
     def retries(self) -> "RetryMode":
         """Retry mode of the inner executor."""
         return self._inner.retries
+
+    @property
+    def step_dependency_config(self) -> "StepDependencyConfig":
+        """Step dependency settings of the inner executor.
+
+        Dagster 1.10 has no such setting and never reads this property.
+        """
+        return self._inner.step_dependency_config
 
     def execute(
         self, plan_context: "PlanOrchestrationContext", execution_plan: "ExecutionPlan"
