@@ -195,15 +195,15 @@ The "Jobs" tab lists the jobs defined in `dagster.yml`, with names prefixed by t
 <figcaption>Job List.</figcaption>
 </figure>
 
-Clicking on `parallel_data_processing` shows the translated pipeline graph. Each op is a Kedro node. Kedro pipeline hooks such as `before_pipeline_run` and `after_pipeline_run` do not appear as ops: the executor fires them before the first node and after the last one.
+Clicking on `data_science` shows the translated pipeline graph. Each op is a Kedro node, and each edge is a dataset that one node writes and the next one reads. Kedro pipeline hooks such as `before_pipeline_run` and `after_pipeline_run` do not appear as ops: the executor fires them before the first node and after the last one.
 
 <figure markdown>
-![Graph describing the "parallel_data_processing" job](../../assets/getting-started/job_graph_dark.png#only-dark){data-gallery="jobs-dark"}
-![Graph describing the "parallel_data_processing" job](../../assets/getting-started/job_graph_light.png#only-light){data-gallery="jobs-light"}
+![Graph describing the "data_science" job](../../assets/getting-started/job_graph_dark.png#only-dark){data-gallery="jobs-dark"}
+![Graph describing the "data_science" job](../../assets/getting-started/job_graph_light.png#only-light){data-gallery="jobs-light"}
 <figcaption>Job Graph.</figcaption>
 </figure>
 
-We can launch the job from the "Launchpad" sub-tab. The Kedro parameters (mapped to Dagster Config) and datasets (mapped to IO managers) can be modified before launching:
+We can launch a job from its "Launchpad" sub-tab, here `parallel_data_processing`. The Kedro parameters (mapped to Dagster Config) and datasets (mapped to IO managers) can be modified before launching:
 
 <figure markdown>
 ![Launchpad for the "parallel_data_processing" job](../../assets/getting-started/job_launchpad_dark.png#only-dark){data-gallery="jobs-dark"}
