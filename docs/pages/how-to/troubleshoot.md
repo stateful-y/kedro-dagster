@@ -37,6 +37,15 @@ You are likely using an unsupported partition type:
 
 Use `StaticPartitionsDefinition` with explicit partition keys, or use Dagster schedules for time-based execution. See the [partitions guide](use-partitions.md).
 
+### Node op fails because the Kedro pipeline hooks did not run
+
+The node op fails with an error that starts with "The Kedro pipeline hooks". The run executed a node op of a Kedro-Dagster job without firing the Kedro pipeline hooks. There are two causes:
+
+- The job has no `executor` in `dagster.yml`, and the executor passed to `dg.Definitions` in `definitions.py` is not wrapped. Pass `executor=with_kedro_hooks(executor, dagster_code_location.kedro_jobs)`, with `with_kedro_hooks` imported from `kedro_dagster`.
+- The job was run with `job.execute_in_process()`, which always uses Dagster's in-process executor. Call `kedro_dagster.execute_in_process(job, dagster_code_location.kedro_jobs)` instead.
+
+See [Hook Lifecycle](../explanation/hook-lifecycle.md#pipeline-level-hooks).
+
 ### UI not reflecting configuration changes
 
 1. Stop the Dagster development server.

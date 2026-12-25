@@ -19,7 +19,7 @@ class TestProjectTranslatorEndToEnd:
 
     @pytest.mark.parametrize("env", ["base", "local"])
     def test_end_to_end(self, env, request):
-        """End-to-end project translation yields jobs, schedules, sensors, assets, and resources."""
+        """End-to-end project translation yields jobs, schedules, assets, and resources, and no sensor."""
         options = request.getfixturevalue(f"kedro_project_exec_filebacked_{env}")
         project_path = options.project_path
 
@@ -36,7 +36,8 @@ class TestProjectTranslatorEndToEnd:
         assert "default" in location.named_schedules
         assert isinstance(location.named_schedules["default"], dg.ScheduleDefinition)
 
-        assert "on_pipeline_error_sensor" in location.named_sensors
+        # Pipeline hooks fire from the executor, so no sensor is created
+        assert location.named_sensors == {}
 
         asset_keys = set(location.named_assets.keys())
         expected = {"input_ds", "node0", "node1", "node2", "node3", "node4"}
@@ -151,9 +152,10 @@ class TestProjectTranslatorMlflow:
         mock_resource = MockKedroRunResource()
         monkeypatch.setattr(KedroRunTranslator, "__init__", lambda self, *args, **kwargs: None)
         monkeypatch.setattr(KedroRunTranslator, "to_dagster", lambda self, *args, **kwargs: mock_resource)
-        monkeypatch.setattr(KedroRunTranslator, "_translate_on_pipeline_error_hook", lambda self, *args, **kwargs: {})
 
-        monkeypatch.setattr(PipelineTranslator, "__init__", lambda self, *args, **kwargs: None)
+        monkeypatch.setattr(
+            PipelineTranslator, "__init__", lambda self, *args, **kwargs: setattr(self, "kedro_jobs", {})
+        )
         monkeypatch.setattr(PipelineTranslator, "to_dagster", lambda self: {})
 
         monkeypatch.setattr(ExecutorCreator, "__init__", lambda self, *args, **kwargs: None)
@@ -244,9 +246,10 @@ class TestProjectTranslatorMlflow:
         mock_resource = MockKedroRunResource()
         monkeypatch.setattr(KedroRunTranslator, "__init__", lambda self, *args, **kwargs: None)
         monkeypatch.setattr(KedroRunTranslator, "to_dagster", lambda self, *args, **kwargs: mock_resource)
-        monkeypatch.setattr(KedroRunTranslator, "_translate_on_pipeline_error_hook", lambda self, *args, **kwargs: {})
 
-        monkeypatch.setattr(PipelineTranslator, "__init__", lambda self, *args, **kwargs: None)
+        monkeypatch.setattr(
+            PipelineTranslator, "__init__", lambda self, *args, **kwargs: setattr(self, "kedro_jobs", {})
+        )
         monkeypatch.setattr(PipelineTranslator, "to_dagster", lambda self: {})
 
         monkeypatch.setattr(ExecutorCreator, "__init__", lambda self, *args, **kwargs: None)

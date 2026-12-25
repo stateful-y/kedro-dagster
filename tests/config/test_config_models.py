@@ -1,6 +1,5 @@
 # mypy: ignore-errors
 
-import warnings
 
 import pytest
 from hypothesis import given, settings
@@ -457,28 +456,6 @@ def test_logger_options_config_compatibility():
     # Should still forbid extra fields
     with pytest.raises(ValidationError):
         LoggerOptions(unknown_field="should_fail")
-
-
-def test_warning_filtering_context_manager():
-    """Test that warnings.catch_warnings context manager works and capture the expected warning."""
-    # Test that we can catch and validate the specific warning
-    with warnings.catch_warnings(record=True) as captured_warnings:
-        warnings.simplefilter("always")  # Capture all warnings
-
-        # This should trigger the warning we want to validate
-        warnings.warn(
-            "Argument(s) 'run_result' which are declared in the hookspec cannot be found in this hook call",
-            UserWarning,
-            stacklevel=2,
-        )
-
-        # Validate that the warning was captured
-        assert len(captured_warnings) == 1
-        warning = captured_warnings[0]
-        assert issubclass(warning.category, UserWarning)
-        assert "run_result" in str(warning.message)
-        assert "hookspec" in str(warning.message)
-        assert "cannot be found in this hook call" in str(warning.message)
 
 
 def test_existing_pydantic_models_still_work():

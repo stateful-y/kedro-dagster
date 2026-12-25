@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import warnings
 
 import dagster as dg
@@ -15,6 +14,7 @@ from kedro.framework.startup import bootstrap_project
 from kedro_dagster.catalog import CatalogTranslator
 from kedro_dagster.config import LoggerOptions, PipelineOptions, get_dagster_config
 from kedro_dagster.dagster import ExecutorCreator, LoggerCreator
+from kedro_dagster.execution import with_kedro_hooks
 from kedro_dagster.nodes import NodeTranslator
 from kedro_dagster.pipelines import PipelineTranslator
 
@@ -83,10 +83,21 @@ def test_pipeline_translator_to_dagster_with_executor(env, request):
     assert "default" in jobs
     assert isinstance(jobs["default"], dg.JobDefinition)
 
+    # The configured executor is wrapped so that it fires the pipeline hooks
+    executor_def = jobs["default"].executor_def
+    assert executor_def.name == "in_process"
+    assert with_kedro_hooks(executor_def, {}) is executor_def
+
+    # The translator keeps the Kedro data of the job for the executor wrapper
+    registered = pipeline_translator.kedro_jobs[jobs["default"].name]
+    assert registered.hook_manager is context._hook_manager
+    assert registered.catalog is pipeline_translator._catalog
+    assert registered.kedro_run.pipeline_name == "__default__"
+
 
 @pytest.mark.parametrize("env", ["base", "local"])
-def test_after_pipeline_run_hook_inputs_fan_in_for_partitions(env, request):
-    """Test that after-pipeline-run hook op declares a Nothing input per partition."""
+def test_partitioned_job_has_one_op_per_partition_and_no_hook_ops(env, request):
+    """A partitioned node becomes one op per partition, and the job has no pipeline hook op."""
     options = request.getfixturevalue(f"kedro_project_partitioned_intermediate_output2_{env}")
     project_path = options.project_path
 
@@ -141,27 +152,9 @@ def test_after_pipeline_run_hook_inputs_fan_in_for_partitions(env, request):
     jobs = pipeline_translator.to_dagster()
     job = jobs["default"]
 
-    # Fetch the after-pipeline-run hook op definition from the job
-    hook_name = "after_pipeline_run_hook_default"
-    node_def = None
-    # Try common Dagster APIs to retrieve node definitions
-    if hasattr(job, "graph") and hasattr(job.graph, "node_defs"):
-        for nd in job.graph.node_defs:
-            if getattr(nd, "name", None) == hook_name:
-                node_def = nd
-                break
-    if node_def is None and hasattr(job, "all_node_defs"):
-        for nd in job.all_node_defs:
-            if getattr(nd, "name", None) == hook_name:
-                node_def = nd
-                break
-
-    assert node_def is not None, "Hook op definition not found in job"
-    ins_keys = set(node_def.ins.keys())
-    # Expect a Nothing input per partition for the last node (node2)
-    # The naming includes both upstream and downstream partition keys for clarity
-    assert "node2__p1__p1_after_pipeline_run_hook_input" in ins_keys
-    assert "node2__p2__p2_after_pipeline_run_hook_input" in ins_keys
+    node_names = {nd.name for nd in job.all_node_defs}
+    assert {"node2__p1", "node2__p2"} <= node_names
+    assert not any("pipeline_run_hook" in name for name in node_names)
 
 
 @pytest.mark.parametrize(
@@ -501,113 +494,6 @@ def test_pipeline_translator_executor_inline_missing(mocker):
     # Act / Assert
     with pytest.raises(ValueError, match=rf"Job-specific executor '{job_name}__executor' not found\."):
         translator.to_dagster()
-
-
-def test_warning_filter_specificity():
-    """Test that the warning filter is specific to the exact message pattern."""
-    # Test that the regex pattern matches correctly
-    test_cases = [
-        # Should match (be filtered)
-        ("Argument(s) 'run_result' which are declared in the hookspec cannot be found in this hook call", True),
-        (
-            "Argument(s) 'run_results' which are declared in the hookspec cannot be found in this hook call",
-            False,
-        ),  # Different argument name
-        (
-            "Arguments 'run_result' which are declared in the hookspec cannot be found in this hook call",
-            False,
-        ),  # Different format
-        (
-            "Argument(s) 'other_arg' which are declared in the hookspec cannot be found in this hook call",
-            False,
-        ),  # Different argument
-        # Should not match (not be filtered)
-        ("Some completely different warning", False),
-        ("hookspec related but different message", False),
-        ("run_result mentioned but not hookspec", False),
-    ]
-
-    # This is the exact pattern used in the code
-    pattern = r"Argument\(s\) 'run_result' which are declared in the hookspec cannot be found in this hook call"
-
-    for message, should_match in test_cases:
-        matches = re.search(pattern, message) is not None
-        if should_match:
-            assert matches, f"Expected pattern to match '{message}' but it didn't"
-        else:
-            assert not matches, f"Expected pattern not to match '{message}' but it did"
-
-
-def test_warning_suppression_in_context():
-    """Test the actual warning suppression context manager usage."""
-    # Test that the context manager works as expected
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            r"Argument\(s\) 'run_result' which are declared in the hookspec cannot be found in this hook call",
-            UserWarning,
-            "pluggy._hooks",
-        )
-
-        # This should be suppressed but the test environment doesn't simulate the exact module
-        # Just test that the warning suppression pattern works as expected
-        original_warn = warnings.warn
-
-        captured_messages = []
-
-        def mock_warn(message, category=UserWarning, stacklevel=1, source=None):
-            captured_messages.append(str(message))
-
-        warnings.warn = mock_warn
-
-        try:
-            warnings.warn(
-                "Argument(s) 'run_result' which are declared in the hookspec cannot be found in this hook call",
-                UserWarning,
-                stacklevel=2,
-            )
-            # The warning was captured by our mock, which means it wasn't filtered by the context
-            # This is expected since we're not running in the exact pluggy context
-            assert len(captured_messages) == 1
-        finally:
-            warnings.warn = original_warn
-
-
-def test_create_after_pipeline_run_hook_op_method_exists(mocker):
-    """Test that the _create_after_pipeline_run_hook_op method exists and can be called."""
-    # Create a minimal mock setup to test that the method exists and has the warning suppression
-    mock_context = mocker.Mock()
-    mock_catalog = mocker.Mock()
-    mock_context.catalog = mock_catalog
-    mock_context._hook_manager = mocker.Mock()
-
-    # This is the minimal constructor args needed
-    translator = PipelineTranslator(
-        dagster_config=mocker.Mock(),
-        context=mock_context,
-        catalog=mock_catalog,
-        project_path="/fake/path",
-        env="test",
-        run_id="test-run",
-        named_assets={},
-        asset_partitions={},
-        named_op_factories={},
-        named_resources={},
-        named_executors={},
-        named_loggers={},
-        enable_mlflow=False,
-    )
-
-    # Test that the method exists
-    assert hasattr(translator, "_create_after_pipeline_run_hook_op")
-    method = translator._create_after_pipeline_run_hook_op
-    assert callable(method)
-
-    # Test that we can call it with a mock pipeline and run params
-    mock_pipeline = mocker.Mock()
-    after_pipeline_run_asset_names = ["test_asset"]
-    hook_op = method("test_job", mock_pipeline, after_pipeline_run_asset_names)
-    assert callable(hook_op)
 
 
 def test_warnings_catch_warnings_context_manager_works():

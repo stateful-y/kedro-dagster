@@ -126,21 +126,8 @@ class TestStaticPartitionMapping:
         jobs = pipeline_translator.to_dagster()
         job = jobs["default"]
 
-        hook_name = "after_pipeline_run_hook_default"
-        node_def = None
-        if hasattr(job, "graph") and hasattr(job.graph, "node_defs"):
-            for nd in job.graph.node_defs:
-                if getattr(nd, "name", None) == hook_name:
-                    node_def = nd
-                    break
-        if node_def is None and hasattr(job, "all_node_defs"):
-            for nd in job.all_node_defs:
-                if getattr(nd, "name", None) == hook_name:
-                    node_def = nd
-                    break
+        node_defs = {nd.name: nd for nd in job.all_node_defs}
 
-        assert node_def is not None, "Hook op definition not found in job"
-        ins_keys = set(node_def.ins.keys())
-
-        assert "node2__p1__a_after_pipeline_run_hook_input" in ins_keys
-        assert "node2__p2__b_after_pipeline_run_hook_input" in ins_keys
+        # Each upstream partition gets its own op, tagged with the mapped downstream partition.
+        assert node_defs["node2__p1"].tags["downstream_partition_key"].endswith("|a")
+        assert node_defs["node2__p2"].tags["downstream_partition_key"].endswith("|b")

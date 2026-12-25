@@ -71,7 +71,7 @@ This creates two files:
 --8<-- "src/kedro_dagster/templates/dagster.yml"
 ```
 
-Notice that `definitions.py` does not need editing to get started. The `dagster.yml` file is where we configure what Dagster sees.
+Notice that `definitions.py` does not need editing to get started. It wraps the default executor with `with_kedro_hooks`, passing the Kedro data of the jobs from the code location, so that Kedro pipeline hooks fire for jobs that do not set an executor in `dagster.yml`. The `dagster.yml` file is where we configure what Dagster sees.
 
 ## 4. Configure jobs, loggers, executors, and schedules
 
@@ -127,7 +127,7 @@ jobs:
   data_science:
     pipeline:
       pipeline_name: data_science
-    loggers: ["console logger"]
+    loggers: ["console_logger"]
     schedule: daily
     executor: sequential
 ```
@@ -195,15 +195,15 @@ The "Jobs" tab lists the jobs defined in `dagster.yml`, with names prefixed by t
 <figcaption>Job List.</figcaption>
 </figure>
 
-Clicking on `parallel_data_processing` shows the translated pipeline graph. Notice that `before_pipeline_run` and `after_pipeline_run` appear as the first and last ops; these preserve your Kedro hooks.
+Clicking on `data_science` shows the translated pipeline graph. Each op is a Kedro node, and each edge is a dataset that one node writes and the next one reads. Kedro pipeline hooks such as `before_pipeline_run` and `after_pipeline_run` do not appear as ops: the executor fires them before the first node and after the last one.
 
 <figure markdown>
-![Graph describing the "parallel_data_processing" job](../../assets/getting-started/job_graph_dark.png#only-dark){data-gallery="jobs-dark"}
-![Graph describing the "parallel_data_processing" job](../../assets/getting-started/job_graph_light.png#only-light){data-gallery="jobs-light"}
+![Graph describing the "data_science" job](../../assets/getting-started/job_graph_dark.png#only-dark){data-gallery="jobs-dark"}
+![Graph describing the "data_science" job](../../assets/getting-started/job_graph_light.png#only-light){data-gallery="jobs-light"}
 <figcaption>Job Graph.</figcaption>
 </figure>
 
-We can launch the job from the "Launchpad" sub-tab. The Kedro parameters (mapped to Dagster Config) and datasets (mapped to IO managers) can be modified before launching:
+We can launch a job from its "Launchpad" sub-tab, here `parallel_data_processing`. The Kedro parameters (mapped to Dagster Config) and datasets (mapped to IO managers) can be modified before launching:
 
 <figure markdown>
 ![Launchpad for the "parallel_data_processing" job](../../assets/getting-started/job_launchpad_dark.png#only-dark){data-gallery="jobs-dark"}
@@ -227,12 +227,12 @@ The "Resources" tab shows one Dagster IO Manager per Kedro dataset; these interf
 <figcaption>Resource list.</figcaption>
 </figure>
 
-The "Automation" tab shows the defined schedules and sensors. Kedro-Dagster uses a sensor to enable the `on_pipeline_error` hook.
+The "Automation" tab shows the schedules defined in `dagster.yml`. Kedro-Dagster creates no sensor.
 
 <figure markdown>
-![List of the schedules and sensors involved in the specified jobs](../../assets/getting-started/automation_list_dark.png#only-dark){data-gallery="automation-dark"}
-![List of the schedules and sensors involved in the specified jobs](../../assets/getting-started/automation_list_light.png#only-light){data-gallery="automation-light"}
-<figcaption>Schedule and Sensor List.</figcaption>
+![List of the schedules of the specified jobs](../../assets/getting-started/automation_list_dark.png#only-dark){data-gallery="automation-dark"}
+![List of the schedules of the specified jobs](../../assets/getting-started/automation_list_light.png#only-light){data-gallery="automation-light"}
+<figcaption>Schedule List.</figcaption>
 </figure>
 
 ---

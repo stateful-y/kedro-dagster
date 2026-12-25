@@ -2,16 +2,16 @@
 
 This module contains `kedro_dagster.pipelines.PipelineTranslator`,
 which takes Kedro pipelines and produces fully wired Dagster jobs. It supports
-static fan-out of partitioned nodes, Kedro hook invocation via dedicated hook
-ops, and resource overrides per job."""
+static fan-out of partitioned nodes, Kedro pipeline hooks fired by the job
+executor, and resource overrides per job."""
 
-import warnings
 from logging import getLogger
 from typing import TYPE_CHECKING, Any
 
 import dagster as dg
 from kedro.pipeline import Pipeline
 
+from kedro_dagster.execution import KedroJob, with_kedro_hooks
 from kedro_dagster.kedro import KedroRunTranslator
 from kedro_dagster.utils import (
     _is_param_name,
@@ -33,6 +33,28 @@ if TYPE_CHECKING:
     from kedro_dagster.config import KedroDagsterConfig
 
 LOGGER = getLogger(__name__)
+
+
+def _get_op_outputs(res: Any) -> dict[str, Any]:
+    """Map output names to the output handles returned by an op invocation in a graph.
+
+    Parameters
+    ----------
+    res : Any
+        Value returned by the op invocation: ``None`` for an op without
+        outputs, one output handle, or a tuple of output handles.
+
+    Returns
+    -------
+    dict[str, Any]
+        Output handles keyed by output name.
+    """
+    if res is None:
+        return {}
+    if hasattr(res, "output_name"):
+        # Single output
+        return {res.output_name: res}
+    return {out_handle.output_name: out_handle for out_handle in res}
 
 
 class PipelineTranslator:
@@ -66,6 +88,12 @@ class PipelineTranslator:
         Mapping of logger name to logger definition.
     enable_mlflow : bool
         Whether MLflow integration is enabled.
+
+    Attributes
+    ----------
+    kedro_jobs : dict[str, KedroJob]
+        Kedro data of each job built, by Dagster job name. The executors
+        that this translator wraps read it.
 
     See Also
     --------
@@ -105,6 +133,7 @@ class PipelineTranslator:
         self._named_executors = named_executors
         self._named_loggers = named_loggers
         self._enable_mlflow = enable_mlflow
+        self.kedro_jobs: dict[str, KedroJob] = {}
 
     def _enumerate_partition_keys(self, partitions_def: dg.PartitionsDefinition | None) -> list[str]:
         """Enumerate partition keys for an asset.
@@ -224,110 +253,6 @@ class PipelineTranslator:
 
         return downstream_per_upstream_partition_key
 
-    def _create_before_pipeline_run_hook(self, job_name: str, pipeline: Pipeline) -> dg.OpDefinition:
-        """Create the pipeline hook op executed before the pipeline run.
-
-        Parameters
-        ----------
-        job_name : str
-            Job name.
-        pipeline : Pipeline
-            Kedro pipeline.
-
-        Returns
-        -------
-        OpDefinition
-            Op that triggers before-pipeline-run hooks.
-        """
-        required_resource_keys = {"kedro_run"}
-        # Only require mlflow if provided in named resources
-        if "mlflow" in self._named_resources:
-            required_resource_keys.add("mlflow")
-
-        @dg.op(
-            name=f"before_pipeline_run_hook_{job_name}",
-            description=f"Hook to be executed before the `{job_name}` pipeline run.",
-            out={"before_pipeline_run_hook_output": dg.Out(dagster_type=dg.Nothing)},
-            required_resource_keys=required_resource_keys,
-        )
-        def before_pipeline_run_hook_op(context: dg.OpExecutionContext) -> dg.Nothing:
-            """Op that fires Kedro before-pipeline-run hooks."""
-            kedro_run_resource = context.resources.kedro_run
-            kedro_run_resource.after_context_created_hook()
-            kedro_run_resource.after_catalog_created_hook()
-
-            self._hook_manager.hook.before_pipeline_run(
-                run_params=kedro_run_resource.run_params,
-                pipeline=pipeline,
-                catalog=self._catalog,
-            )
-
-        return before_pipeline_run_hook_op
-
-    def _create_after_pipeline_run_hook_op(
-        self,
-        job_name: str,
-        pipeline: Pipeline,
-        after_pipeline_run_asset_names: list[str],
-    ) -> dg.OpDefinition:
-        """Create the pipeline hook op executed after the pipeline run.
-
-        Parameters
-        ----------
-        job_name : str
-            Job name.
-        pipeline : Pipeline
-            Kedro pipeline.
-        after_pipeline_run_asset_names : list[str]
-            Names of Nothing inputs to fan-in.
-
-        Returns
-        -------
-        OpDefinition
-            Op that triggers after-pipeline-run hooks.
-        """
-        after_pipeline_run_hook_ins: dict[str, dg.In] = {}
-        for asset_name in after_pipeline_run_asset_names:
-            after_pipeline_run_hook_ins[asset_name] = dg.In(dagster_type=dg.Nothing)
-
-        required_resource_keys = {"kedro_run"}
-        # Only require mlflow if provided in named resources
-        if "mlflow" in self._named_resources:
-            required_resource_keys.add("mlflow")
-
-        @dg.op(
-            name=f"after_pipeline_run_hook_{job_name}",
-            description=f"Hook to be executed after the `{job_name}` pipeline run.",
-            ins=after_pipeline_run_hook_ins,
-            required_resource_keys=required_resource_keys,
-        )
-        def after_pipeline_run_hook_op(context: dg.OpExecutionContext) -> dg.Nothing:
-            """Op that fires Kedro after-pipeline-run hooks."""
-            kedro_run_resource = context.resources.kedro_run
-            run_params = kedro_run_resource.run_params
-
-            # NOTE: We set run_results=None because, in the Dagster context, we do not have access
-            # to the Kedro run results dictionary (mapping dataset names to DatasetSaveError objects).
-            # This means that hooks relying on run_results for error reporting or post-processing
-            # will not receive this information. This is a known limitation of the Dagster integration.
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore",
-                    r"Argument(s) 'run_result' which are declared in the hookspec cannot be found in this hook call",
-                    UserWarning,
-                    # NOTE: This filter depends on pluggy internals ('pluggy._hooks').
-                    # If pluggy changes its internal structure, this filter may need to be updated.
-                    "pluggy._hooks",
-                )
-                self._hook_manager.hook.after_pipeline_run(
-                    run_results=None,
-                    run_params=run_params,
-                    pipeline=pipeline,
-                    catalog=self._catalog,
-                )
-
-        return after_pipeline_run_hook_op
-
     def translate_pipeline(
         self,
         pipeline: Pipeline,
@@ -360,7 +285,10 @@ class PipelineTranslator:
         job_name : str
             Name of the job.
         executor_def : ExecutorDefinition or None, optional
-            Executor definition.
+            Executor definition. It is wrapped with
+            `kedro_dagster.execution.with_kedro_hooks` and ``kedro_jobs`` so
+            that the job fires the Kedro pipeline hooks. ``None`` lets the
+            job use the executor of ``dg.Definitions``.
         logger_defs : dict[str, LoggerDefinition] or None, optional
             Logger definitions.
         loggers_config : dict[str, Any] or None, optional
@@ -376,7 +304,6 @@ class PipelineTranslator:
         `kedro_dagster.pipelines.PipelineTranslator.to_dagster` :
             Iterates over configured jobs and calls this method.
         """
-        before_pipeline_run_hook_op = self._create_before_pipeline_run_hook(job_name, pipeline)
 
         @dg.graph(
             name=f"{self._env}__{job_name}",
@@ -385,8 +312,6 @@ class PipelineTranslator:
         )
         def pipeline_graph() -> None:
             """Compose the Dagster graph for a single Kedro pipeline."""
-            before_pipeline_run_hook_output = before_pipeline_run_hook_op()
-
             # Collect input assets
             materialized_in_assets: dict[str, Any] = {}
             for dataset_name in pipeline.inputs():
@@ -402,14 +327,9 @@ class PipelineTranslator:
                         )
 
             partitioned_out_assets: dict[str, dict[str, Any]] = {}
-            after_pipeline_run_hook_inputs: dict[str, Any] = {}
 
-            n_layers = len(pipeline.grouped_nodes)
             # Iterate in topological order over layers of the pipeline
-            for i_layer, layer in enumerate(pipeline.grouped_nodes):
-                is_node_in_first_layer = i_layer == 0
-                is_node_in_last_layer = i_layer == n_layers - 1
-
+            for layer in pipeline.grouped_nodes:
                 for node in layer:
                     downstream_per_upstream_partition_key = self._get_node_partition_keys(node)
 
@@ -424,15 +344,9 @@ class PipelineTranslator:
                         if in_asset_name in materialized_in_assets:
                             inputs_kwargs[in_asset_name] = materialized_in_assets[in_asset_name]
 
-                    if is_node_in_first_layer:
-                        inputs_kwargs["before_pipeline_run_hook_output"] = before_pipeline_run_hook_output
-
                     if not downstream_per_upstream_partition_key:
                         # Unpartitioned single invocation
-                        base_op = self._named_op_factories[op_name](
-                            is_in_first_layer=is_node_in_first_layer,
-                            is_in_last_layer=is_node_in_last_layer,
-                        )
+                        base_op = self._named_op_factories[op_name]()
 
                         partition_keys_per_in_asset_names = {}
                         for asset_name, asset_partitions_val in partitioned_out_assets.items():
@@ -446,18 +360,11 @@ class PipelineTranslator:
                                     inputs_kwargs[asset_name + f"__{formatted_partition_key}"] = asset_partition_val
 
                         op = self._named_op_factories[op_name](
-                            is_in_first_layer=is_node_in_first_layer,
-                            is_in_last_layer=is_node_in_last_layer,
                             partition_keys_per_in_asset_names=partition_keys_per_in_asset_names,
                         )
                         res = op(**inputs_kwargs)
 
-                        # Capture outputs
-                        if hasattr(res, "output_name"):
-                            # Single output
-                            materialized_out_assets_op = {res.output_name: res}
-                        else:
-                            materialized_out_assets_op = {out_handle.output_name: out_handle for out_handle in res}
+                        materialized_out_assets_op = _get_op_outputs(res)
 
                         for out_dataset in node.outputs:
                             out_asset_name = format_dataset_name(out_dataset)
@@ -465,10 +372,6 @@ class PipelineTranslator:
 
                             if out_asset is not None:
                                 materialized_in_assets[out_asset_name] = out_asset
-
-                        for out_asset_name, out_asset in materialized_out_assets_op.items():
-                            if out_asset_name.endswith("_after_pipeline_run_hook_input"):
-                                after_pipeline_run_hook_inputs[out_asset_name] = out_asset
                         continue
 
                     # Partitioned: fan out node execution per partition key
@@ -480,39 +383,15 @@ class PipelineTranslator:
                             "upstream_partition_key": in_asset_partition_key,
                             "downstream_partition_key": out_asset_partition_key,
                         }
-                        op = self._named_op_factories[op_name](
-                            is_in_first_layer=is_node_in_first_layer,
-                            is_in_last_layer=is_node_in_last_layer,
-                            partition_keys=op_partition_keys,
-                        )
+                        op = self._named_op_factories[op_name](partition_keys=op_partition_keys)
 
                         res = op(**inputs_kwargs)
 
-                        # Capture outputs
-                        if hasattr(res, "output_name"):
-                            # Single output
-                            materialized_out_assets_op = {res.output_name: res}
-                        else:
-                            materialized_out_assets_op = {out_handle.output_name: out_handle for out_handle in res}
+                        materialized_out_assets_op = _get_op_outputs(res)
 
+                        out_partition_key = out_asset_partition_key.split("|")[1]
                         for out_asset_name, out_asset in materialized_out_assets_op.items():
-                            out_partition_key = out_asset_partition_key.split("|")[1]
-                            formatted_out_partition_key = format_partition_key(out_partition_key)
-
-                            if not out_asset_name.endswith("_after_pipeline_run_hook_input"):
-                                partitioned_out_assets.setdefault(out_asset_name, {})[out_partition_key] = out_asset
-                            elif is_node_in_last_layer:
-                                after_pipeline_run_hook_in_name = (
-                                    out_asset_name.split("_after_pipeline_run_hook_input")[0]
-                                    + f"__{formatted_out_partition_key}"
-                                    + "_after_pipeline_run_hook_input"
-                                )
-                                after_pipeline_run_hook_inputs[after_pipeline_run_hook_in_name] = out_asset
-
-            after_pipeline_run_hook_op = self._create_after_pipeline_run_hook_op(
-                job_name, pipeline, list(after_pipeline_run_hook_inputs.keys())
-            )
-            after_pipeline_run_hook_op(**after_pipeline_run_hook_inputs)
+                            partitioned_out_assets.setdefault(out_asset_name, {})[out_partition_key] = out_asset
 
         kedro_run_translator = KedroRunTranslator(
             context=self._context,
@@ -539,12 +418,24 @@ class PipelineTranslator:
         if "mlflow" in self._named_resources:
             resource_defs |= {"mlflow": self._named_resources["mlflow"]}
 
+        # A job without an executor uses the executor passed to `dg.Definitions`,
+        # which `definitions.py` wraps with `with_kedro_hooks`.
+        if executor_def is not None:
+            executor_def = with_kedro_hooks(executor_def, self.kedro_jobs)
+
         job = pipeline_graph.to_job(
             name=f"{self._env}__{job_name}",
             resource_defs=resource_defs,
             executor_def=executor_def,
             logger_defs=logger_defs,
             config=loggers_config,
+        )
+
+        self.kedro_jobs[job.name] = KedroJob(
+            kedro_run=kedro_run_resource,
+            pipeline=pipeline,
+            hook_manager=self._hook_manager,
+            catalog=self._catalog,
         )
 
         return job

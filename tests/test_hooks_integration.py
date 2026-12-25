@@ -16,6 +16,7 @@ from kedro.pipeline import Pipeline, node
 from kedro_dagster.catalog import CatalogTranslator
 from kedro_dagster.config import get_dagster_config
 from kedro_dagster.dagster import ExecutorCreator, LoggerCreator
+from kedro_dagster.execution import execute_in_process
 from kedro_dagster.kedro import KedroRunTranslator
 from kedro_dagster.nodes import NodeTranslator
 from kedro_dagster.pipelines import PipelineTranslator
@@ -31,6 +32,7 @@ class RecordingHooks:
     after_node_run_calls: list[str] = field(default_factory=list)
     before_pipeline_run_calls: int = 0
     after_pipeline_run_calls: int = 0
+    after_pipeline_run_results: list = field(default_factory=list)
     after_catalog_created_calls: int = 0
 
     @hook_impl
@@ -62,8 +64,9 @@ class RecordingHooks:
         self.before_pipeline_run_calls += 1
 
     @hook_impl
-    def after_pipeline_run(self, run_params, pipeline, catalog):
+    def after_pipeline_run(self, run_params, run_result, pipeline, catalog):
         self.after_pipeline_run_calls += 1
+        self.after_pipeline_run_results.append(run_result)
 
     @hook_impl
     def after_catalog_created(
@@ -187,13 +190,14 @@ class TestHooksEndToEnd:
         )
         jobs = pipeline_translator.to_dagster()
 
-        result = jobs["default"].execute_in_process()
+        result = execute_in_process(jobs["default"], pipeline_translator.kedro_jobs)
         assert result.success
 
         assert hooks.after_catalog_created_calls >= 1
 
         assert hooks.before_pipeline_run_calls == 1
         assert hooks.after_pipeline_run_calls == 1
+        assert hooks.after_pipeline_run_results == [{}]
 
         DEFAULT_PIPELINE_NODE_COUNT = 5
         assert len(hooks.before_node_run_calls) == DEFAULT_PIPELINE_NODE_COUNT
@@ -213,24 +217,8 @@ class TestHooksPipelineTranslator:
         t = _make_pipeline_translator()
         assert t._enumerate_partition_keys(None) == []
 
-    def test_before_after_pipeline_hooks_require_mlflow_conditionally(self):
-        """Before/after pipeline hook ops require 'mlflow' resource only when enabled."""
-        t1 = _make_pipeline_translator()
-        op1 = t1._create_before_pipeline_run_hook("job", Pipeline([]))
-        assert "mlflow" not in op1.required_resource_keys
-
-        after1 = t1._create_after_pipeline_run_hook_op("job", Pipeline([]), ["x_after_pipeline_run_hook_input"])
-        assert "mlflow" not in after1.required_resource_keys
-        assert "x_after_pipeline_run_hook_input" in after1.ins
-
-        t2 = _make_pipeline_translator({"mlflow": object()})
-        op2 = t2._create_before_pipeline_run_hook("job", Pipeline([]))
-        assert "mlflow" in op2.required_resource_keys
-        after2 = t2._create_after_pipeline_run_hook_op("job", Pipeline([]), [])
-        assert "mlflow" in after2.required_resource_keys
-
-    def test_node_op_declares_after_hook_output_and_mlflow_requirement(self):
-        """Node op declares the after-pipeline-run Nothing output and mlflow resource conditionally."""
+    def test_node_op_declares_no_hook_output_and_mlflow_requirement(self):
+        """Node op declares only the node outputs, and the mlflow resource conditionally."""
         catalog = DataCatalog()
         nt_without_mlflow = NodeTranslator(
             pipelines=[Pipeline([])],
@@ -254,7 +242,7 @@ class TestHooksPipelineTranslator:
 
         n = node(func=lambda inputs: {"out": 1}, inputs=["inp"], outputs=["out"], name="N")
         op1 = nt_without_mlflow.create_op(n)
-        assert any(name.endswith("_after_pipeline_run_hook_input") for name in op1.outs)
+        assert set(op1.outs) == {"out"}
         assert "mlflow" not in op1.required_resource_keys
 
         op2 = nt_with_mlflow.create_op(n)

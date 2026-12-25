@@ -152,21 +152,6 @@ class TestSpaceflightsQuickstart:
         assert isinstance(location.named_loggers["console_logger"], dg.LoggerDefinition)
 
     @pytest.mark.parametrize("env", ["base", "local"])
-    def test_error_sensor_exists(self, env, request):
-        """Verify that the on_pipeline_error sensor is created for hook preservation."""
-        options = request.getfixturevalue(f"kedro_project_spaceflights_quickstart_{env}")
-        project_path = options.project_path
-
-        bootstrap_project(project_path)
-        session = KedroSession.create(project_path=project_path, env=env)
-        session.load_context()
-
-        translator = KedroProjectTranslator(project_path=project_path, env=env)
-        location = translator.to_dagster()
-
-        assert "on_pipeline_error_sensor" in location.named_sensors
-
-    @pytest.mark.parametrize("env", ["base", "local"])
     def test_resources_created(self, env, request):
         """Verify that resources are created including kedro_run and IO managers."""
         options = request.getfixturevalue(f"kedro_project_spaceflights_quickstart_{env}")

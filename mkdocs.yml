@@ -274,6 +274,7 @@ nav:
     - Use Partitions: pages/how-to/use-partitions.md
     - Use MLflow: pages/how-to/use-mlflow.md
     - Deploy to Production: pages/how-to/deploy-to-production.md
+    - Upgrade from 0.8: pages/how-to/upgrade-from-0-8.md
     - Troubleshooting: pages/how-to/troubleshoot.md
     - Contributing: pages/how-to/contribute.md
   - Explanation:
