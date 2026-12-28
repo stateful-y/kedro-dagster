@@ -22,6 +22,7 @@ import dagster as dg
 import pandas as pd
 import pytest
 import yaml
+from dagster._check import CheckError
 from kedro.framework.hooks import hook_impl
 from kedro.framework.session import KedroSession
 from kedro.framework.startup import bootstrap_project
@@ -33,7 +34,7 @@ from kedro_dagster.dagster import ScheduleCreator
 from kedro_dagster.execution import execute_in_process
 from kedro_dagster.nodes import NodeTranslator
 from kedro_dagster.translator import KedroProjectTranslator
-from kedro_dagster.utils import KEDRO_VERSION
+from kedro_dagster.utils import DAGSTER_VERSION, KEDRO_VERSION
 
 from .scenarios.execution import execute_job, hook_names, hook_records, load_defs, mlflow_runs, pipeline_entry
 from .scenarios.kedro_projects import options_from_scenario_folder, partition_scenario_folders
@@ -1789,6 +1790,11 @@ REFUSED_ASSET_RANGES = {
     "static-definition": ("clean_regions_set", "eu", "us", ["static 'eu', 'us'", "'clean_regions'", "time-window"]),
     "key-outside-the-definition": ("load_sales_set", "2023-12-30", "2024-01-02", ["'2023-12-30' is not a key"]),
 }
+# Dagster before 1.12 refuses a range that starts before its definition when it creates the run,
+# so the wrapped executor never sees it: `test_asset_range_before_the_definition_start` covers it.
+WRAPPED_ASSET_RANGES = {
+    name: case for name, case in REFUSED_ASSET_RANGES.items() if name != "key-outside-the-definition"
+}
 
 
 class TestRefusedRangeRuns:
@@ -1823,7 +1829,7 @@ class TestRefusedRangeRuns:
         assert hook_records(range_project.project) == []
 
     @pytest.mark.parametrize(
-        ("graph", "start", "end", "texts"), REFUSED_ASSET_RANGES.values(), ids=REFUSED_ASSET_RANGES
+        ("graph", "start", "end", "texts"), WRAPPED_ASSET_RANGES.values(), ids=WRAPPED_ASSET_RANGES
     )
     def test_asset_run_through_the_wrapped_executor(self, range_project, instance, graph, start, end, texts):
         result = dg.execute_job(
@@ -1839,6 +1845,29 @@ class TestRefusedRangeRuns:
         for text in texts:
             assert text in message
         assert not any(event.is_step_start for event in result.all_events)
+        assert hook_records(range_project.project) == []
+
+    def test_asset_range_before_the_definition_start(self, range_project, instance):
+        """Dagster before 1.12 refuses the range when it creates the run, later versions leave it to the wrapper."""
+        graph, start, end, texts = REFUSED_ASSET_RANGES["key-outside-the-definition"]
+        launch = {
+            "instance": instance,
+            "asset_selection": list(range_project.kedro_runs.assets[graph].keys),
+            "tags": _range_tags(start, end),
+            "raise_on_error": False,
+        }
+        job = range_project.project.repo.get_reconstructable_job("__ASSET_JOB")
+
+        if DAGSTER_VERSION < (1, 12):
+            with pytest.raises(CheckError, match="before the partitions definition start"):
+                dg.execute_job(job, **launch)
+        else:
+            result = dg.execute_job(job, **launch)
+            assert not result.success
+            message = _range_failure(result)
+            for text in texts:
+                assert text in message
+            assert not any(event.is_step_start for event in result.all_events)
         assert hook_records(range_project.project) == []
 
     @pytest.mark.parametrize("raise_on_error", [True, False])
