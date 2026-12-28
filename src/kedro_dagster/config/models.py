@@ -951,10 +951,6 @@ class ScheduleOptions(BaseModel):
         Timezone in which the schedule should execute. Rejected for a job with
         a time-window definition, whose schedule uses the time zone of the
         definition.
-    description : str or None
-        Optional description of the schedule.
-    metadata : dict[str, Any] or None
-        Additional metadata for the schedule.
     minute_of_hour : int or None
         Minute after the end of each period at which the run starts. Hourly,
         daily, weekly and monthly definitions.
@@ -966,6 +962,10 @@ class ScheduleOptions(BaseModel):
     day_of_month : int or None
         Day of the month on which the run starts, from 1 to 31. Monthly
         definitions.
+    description : str or None
+        Optional description of the schedule.
+    metadata : dict[str, Any] or None
+        Additional metadata for the schedule.
 
     Examples
     --------
@@ -989,12 +989,12 @@ class ScheduleOptions(BaseModel):
 
     cron_schedule: str | None = None
     execution_timezone: str | None = None
-    description: str | None = None
-    metadata: dict[str, Any] | None = None
     minute_of_hour: int | None = None
     hour_of_day: int | None = None
     day_of_week: int | None = None
     day_of_month: int | None = None
+    description: str | None = None
+    metadata: dict[str, Any] | None = None
 
     model_config = ConfigDict(extra="forbid")
 

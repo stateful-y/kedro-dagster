@@ -132,14 +132,14 @@ class DagsterPartitionedDataset(PartitionedDataset):
         never removes the partitions it does not write.
     save_lazily : bool
         Whether to save lazily.
-    metadata : dict[str, Any] or None
-        Arbitrary metadata.
     allow_missing_partitions : bool
         Whether a read of this dataset accepts selected partitions that are missing from
         storage. When true, the reading node receives only the partitions that exist.
         When false, the run fails and names the missing keys. This replaces the
         `allow_nonexistent_upstream_partitions` argument of `TimeWindowPartitionMapping`,
         which is not accepted.
+    metadata : dict[str, Any] or None
+        Arbitrary metadata.
 
     Raises
     ------
@@ -253,8 +253,8 @@ class DagsterPartitionedDataset(PartitionedDataset):
         fs_args: dict[str, Any] | None = None,
         overwrite: bool = False,
         save_lazily: bool = True,
-        metadata: dict[str, Any] | None = None,
         allow_missing_partitions: bool = False,
+        metadata: dict[str, Any] | None = None,
     ):
         super().__init__(
             path=path,
