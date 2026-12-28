@@ -958,7 +958,7 @@ EXTRA_ASSETS = [daily_hand_written]
 
 def test_daily_hand_written_asset_with_a_no_key_node_asset(project_scenario_factory, tmp_path, instance):
     """Scenario "daily hand-written asset with a no-key node asset"."""
-    from kedro_dagster._partitions import describe_partitions_definition
+    from kedro_dagster.utils import describe_partitions_definition
 
     options = _asset_runs_project(project_scenario_factory, "asset-runs-daily-hand-written")
     project = write_defs(options.project_path, tmp_path, extra_assets=DAILY_HAND_WRITTEN)

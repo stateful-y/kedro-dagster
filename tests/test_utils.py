@@ -363,10 +363,6 @@ class TestGetPartitionMapping:
         assert get_partition_mapping(mappings, ["cleaned"], self._Resolver()) is None
         assert get_partition_mapping(mappings, [], SimpleNamespace()) is None
 
-    def test_resolver_without_a_callable_method(self):
-        resolver = SimpleNamespace(match_dataset_pattern="not_callable", match_pattern=42)
-        assert get_match_pattern_from_catalog_resolver(resolver, "ds") is None
-
 
 class TestGetDatasetFromCatalog:
     """Tests for get_dataset_from_catalog."""

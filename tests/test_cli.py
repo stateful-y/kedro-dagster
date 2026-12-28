@@ -687,6 +687,7 @@ class TestPatternCommands:
                 },
                 "adhoc": {"pipeline": {"pipeline_name": "adhoc"}},  # no schedule, no namespaces
                 "daily_sales": {"pipeline": {"pipeline_name": "sales"}, "schedule": {"hour_of_day": 2}},
+                "daily_report": {"pipeline": {"pipeline_name": "report"}, "schedule": {"description": "x"}},
             }
         })
 
@@ -709,6 +710,7 @@ class TestPatternCommands:
         assert "schedule=0 0 * * *" in result.output  # inline ScheduleOptions
         assert "adhoc" in result.output  # literal job with no schedule / no namespaces
         assert "daily_sales  (pipeline=sales; schedule=hour_of_day=2)" in result.output  # offset with no cron
+        assert "daily_report  (pipeline=report; schedule=<inline>)" in result.output  # no cron and no offset
 
     def test_list_patterns_lists_factory_keys_only(self, monkeypatch):
         """list-patterns prints factory keys and omits literal jobs."""

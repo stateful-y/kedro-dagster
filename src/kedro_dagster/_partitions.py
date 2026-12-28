@@ -16,10 +16,16 @@ from typing import TYPE_CHECKING, Any
 import dagster as dg
 from kedro.io import DatasetError, MemoryDataset
 
-from kedro_dagster.constants import DEFAULT_MAX_KEYS_PER_RUN, RANGE_TAG
+from kedro_dagster.constants import DEFAULT_MAX_KEYS_PER_RUN, DEFAULT_PARTITION_PARAMS, RANGE_TAG
 from kedro_dagster.datasets.nothing_dataset import DagsterNothingDataset
 from kedro_dagster.datasets.partitioned_dataset import DagsterPartitionedDataset
-from kedro_dagster.utils import _is_param_name, format_node_name, get_dataset_from_catalog, get_partition_mapping
+from kedro_dagster.utils import (
+    _is_param_name,
+    describe_partitions_definition,
+    format_node_name,
+    get_dataset_from_catalog,
+    get_partition_mapping,
+)
 
 try:
     # Dagster 1.11 and later read the current time and the instance from a loading context.
@@ -33,8 +39,6 @@ if TYPE_CHECKING:
     from kedro.io import CatalogProtocol
     from kedro.pipeline import Pipeline
     from kedro.pipeline.node import Node
-
-DEFAULT_PARTITION_PARAMS = ("partition_key", "partition_start", "partition_end")
 
 # kedro-mlflow classes that write into the MLflow run of the Dagster run. They are matched
 # by name so that kedro-mlflow stays an optional dependency.
@@ -67,46 +71,6 @@ class NodeGrouping:
     groups: dict[str, dg.PartitionsDefinition | None]
     linked_sets: tuple[frozenset[str], ...]
     warnings: dict[str, str] = field(default_factory=dict)
-
-    def linked_set(self, node_name: str) -> frozenset[str]:
-        """Return the linked set that holds a node.
-
-        Parameters
-        ----------
-        node_name : str
-            Kedro node name.
-
-        Returns
-        -------
-        frozenset[str]
-            Names of the nodes of the set.
-        """
-        for linked_set in self.linked_sets:
-            if node_name in linked_set:
-                return linked_set
-        raise KeyError(node_name)
-
-
-def describe_partitions_definition(partitions_def: dg.PartitionsDefinition | None) -> str:
-    """Return a short text that names a partition definition in an error message.
-
-    Parameters
-    ----------
-    partitions_def : PartitionsDefinition or None
-        Partition definition, or `None` for the no-key group.
-
-    Returns
-    -------
-    str
-        Description of the definition.
-    """
-    if partitions_def is None:
-        return "no key"
-    if isinstance(partitions_def, dg.DynamicPartitionsDefinition):
-        return f"dynamic '{partitions_def.name}'"
-    if isinstance(partitions_def, dg.StaticPartitionsDefinition):
-        return f"static {str(partitions_def)}"
-    return str(partitions_def).rstrip(".")
 
 
 def is_tracking_dataset(dataset: Any) -> bool:
@@ -222,7 +186,7 @@ def _distinct_definitions(datasets: Iterable[str], view: _CatalogView) -> list[d
 def group_nodes(
     pipeline: Pipeline,
     catalog: CatalogProtocol,
-    partition_params: Collection[str] = DEFAULT_PARTITION_PARAMS,
+    partition_params: Collection[str],
     checked_nodes: Collection[str] | None = None,
 ) -> NodeGrouping:
     """Sort the nodes of a pipeline into groups that run with one partition key.
@@ -658,7 +622,7 @@ class PartitionPlan:
     mappings : dict[tuple[str, str], PartitionMapping]
         Resolved mapping of each partitioned read of a keyed translated node, keyed by
         (node name, input dataset name).
-    partition_params : tuple[str, str, str]
+    partition_params : tuple[str, ...]
         Names of the key, start and end partition parameters of the project.
     writers : dict[str, str]
         Name of the node that writes each dataset, over every registered pipeline.
@@ -676,16 +640,16 @@ class PartitionPlan:
     """
 
     grouping: NodeGrouping
-    job_partitions: dict[str, dg.PartitionsDefinition | None] = field(default_factory=dict)
-    assets: tuple[AssetPlan, ...] = ()
-    dataset_assets: dict[str, AssetPlan] = field(default_factory=dict)
-    mappings: dict[tuple[str, str], dg.PartitionMapping] = field(default_factory=dict)
-    partition_params: tuple[str, ...] = DEFAULT_PARTITION_PARAMS
-    writers: dict[str, str] = field(default_factory=dict)
-    job_nodes: dict[str, frozenset[str]] = field(default_factory=dict)
-    persisted: frozenset[str] = frozenset()
-    tracking_sets: tuple[frozenset[str], ...] = ()
-    range_maxima: dict[str, int] = field(default_factory=dict)
+    job_partitions: dict[str, dg.PartitionsDefinition | None]
+    assets: tuple[AssetPlan, ...]
+    dataset_assets: dict[str, AssetPlan]
+    mappings: dict[tuple[str, str], dg.PartitionMapping]
+    partition_params: tuple[str, ...]
+    writers: dict[str, str]
+    job_nodes: dict[str, frozenset[str]]
+    persisted: frozenset[str]
+    tracking_sets: tuple[frozenset[str], ...]
+    range_maxima: dict[str, int]
 
 
 def partition_param_values(
@@ -943,10 +907,10 @@ class _PlanBuilder:
         if errors:
             raise ValueError("\n\n".join(errors))
 
-    def range_maxima(self, default: int | None, configured: Mapping[str, int | None]) -> dict[str, int]:
+    def range_maxima(self, default: int, configured: Mapping[str, int | None]) -> dict[str, int]:
         """Resolve the maximum of each node that opts in to range runs, and check the opt-ins.
 
-        A node's maximum is its value in ``configured``, else ``default``, else 31.
+        A node's maximum is its value in ``configured``, else ``default``.
         """
         errors = []
         for name in configured:
@@ -966,7 +930,7 @@ class _PlanBuilder:
             node = self.nodes[name]
             if RANGE_TAG not in node.tags:
                 continue
-            maxima[name] = configured.get(name) or default or DEFAULT_MAX_KEYS_PER_RUN
+            maxima[name] = configured.get(name) or default
             if name not in self.translated:
                 continue
             group = self.grouping.groups[name]
@@ -1242,7 +1206,7 @@ class _PlanBuilder:
                 )
             return
         if isinstance(mapping, dg.IdentityPartitionMapping):
-            if _is_time_window(partitions_def) != _is_time_window(upstream_def):
+            if _definition_kind(partitions_def) != _definition_kind(upstream_def):
                 raise ValueError(f"{context} with {described}, which needs two definitions of the same kind.")
             if _is_time_window(partitions_def) and partitions_def != upstream_def:
                 raise ValueError(
@@ -1287,7 +1251,7 @@ class _PlanBuilder:
     def tracking_sets(self) -> tuple[frozenset[str], ...]:
         """Return the linked sets that a kedro-mlflow tracking dataset links, in the order of their first node."""
         sets = {
-            self.grouping.linked_set(self.writer[dataset])
+            next(linked_set for linked_set in self.grouping.linked_sets if self.writer[dataset] in linked_set)
             for dataset in sorted(self.read)
             if dataset in self.writer and self.view.is_tracking(dataset)
         }
@@ -1311,7 +1275,7 @@ def plan_partitions(
     translated: Collection[str],
     partition_params: Collection[str] = DEFAULT_PARTITION_PARAMS,
     current_time: datetime | None = None,
-    max_keys_per_run: int | None = None,
+    max_keys_per_run: int = DEFAULT_MAX_KEYS_PER_RUN,
     range_nodes: Mapping[str, int | None] | None = None,
 ) -> PartitionPlan:
     """Group the nodes, check the jobs and assets, and resolve every partitioned read.
@@ -1332,8 +1296,8 @@ def plan_partitions(
         Names of the project's partition parameters, the key parameter first.
     current_time : datetime or None
         Time at which the static selections are checked. Defaults to now.
-    max_keys_per_run : int or None
-        Project default of the maximum number of keys per range run. `None` keeps 31.
+    max_keys_per_run : int
+        Project default of the maximum number of keys per range run.
     range_nodes : Mapping[str, int or None] or None
         Maximum number of keys per range run of single nodes, by node name. A value of
         `None` takes the project default.

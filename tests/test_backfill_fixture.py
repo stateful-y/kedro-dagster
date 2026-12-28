@@ -61,3 +61,12 @@ def test_asset_backfill_gives_one_successful_run_per_key(backfill, defs_file):
     runs = backfill.run(defs_file, KEYS, asset_keys=["daily_asset"])
 
     _assert_one_successful_run_per_key(runs)
+
+
+@pytest.mark.parametrize(
+    "selection", [{}, {"job_name": "daily_job", "asset_keys": ["daily_asset"]}], ids=["neither", "both"]
+)
+def test_backfill_needs_exactly_one_of_a_job_and_assets(backfill, defs_file, selection):
+    """The fixture refuses a backfill that names neither or both of a job and assets."""
+    with pytest.raises(ValueError, match="exactly one of job_name and asset_keys"):
+        backfill.run(defs_file, KEYS, **selection)

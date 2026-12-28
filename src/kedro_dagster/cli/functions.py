@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import click
 
+from kedro_dagster.config.models import SCHEDULE_OFFSET_FIELDS
 from kedro_dagster.utils import DAGSTER_VERSION, find_kedro_project, write_jinja_template
 
 if TYPE_CHECKING:
@@ -163,9 +164,6 @@ def _load_config_and_pipelines(env: str) -> tuple["KedroDagsterConfig", dict[str
     # Materialize the lazy pipeline registry into a plain dict.
     registered_pipelines = dict(pipelines)
     return dagster_config, registered_pipelines
-
-
-SCHEDULE_OFFSET_FIELDS = ("minute_of_hour", "hour_of_day", "day_of_week", "day_of_month")
 
 
 def _format_schedule(schedule: "ScheduleOptions | str") -> str:

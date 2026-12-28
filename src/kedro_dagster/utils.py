@@ -857,3 +857,25 @@ def _get_op_outputs(res: Any) -> dict[str, Any]:
         # Single output
         return {res.output_name: res}
     return {out_handle.output_name: out_handle for out_handle in res}
+
+
+def describe_partitions_definition(partitions_def: dg.PartitionsDefinition | None) -> str:
+    """Return a short text that names a partition definition in an error message.
+
+    Parameters
+    ----------
+    partitions_def : PartitionsDefinition or None
+        Partition definition, or `None` for the no-key group.
+
+    Returns
+    -------
+    str
+        Description of the definition.
+    """
+    if partitions_def is None:
+        return "no key"
+    if isinstance(partitions_def, dg.DynamicPartitionsDefinition):
+        return f"dynamic '{partitions_def.name}'"
+    if isinstance(partitions_def, dg.StaticPartitionsDefinition):
+        return f"static {str(partitions_def)}"
+    return str(partitions_def).rstrip(".")

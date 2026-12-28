@@ -179,7 +179,7 @@ class KedroProjectTranslator:
         dagster_config : BaseModel
             Validated configuration for Kedro-Dagster.
         translate_all : bool
-            If ``True``, translate all discovered pipelines; otherwise, only
+            If ``True``, translate all registered pipelines; otherwise, only
             those referenced by jobs in the configuration.
 
         Returns
@@ -215,7 +215,7 @@ class KedroProjectTranslator:
             job_pipelines[job_name] = pipelines.get(pipeline_name).filter(**filter_params)
         return job_pipelines
 
-    def plan_partitions(self, dagster_config: "BaseModel", defined_pipelines: list["Pipeline"]) -> PartitionPlan:
+    def create_partition_plan(self, dagster_config: "BaseModel", defined_pipelines: list["Pipeline"]) -> PartitionPlan:
         """Run the load-time partition step over every registered pipeline.
 
         Parameters
@@ -352,7 +352,7 @@ class KedroProjectTranslator:
         named_loggers = self.logger_creator.create_loggers()
 
         defined_pipelines = self.get_defined_pipelines(dagster_config=dagster_config, translate_all=translate_all)
-        partition_plan = self.plan_partitions(dagster_config, defined_pipelines)
+        partition_plan = self.create_partition_plan(dagster_config, defined_pipelines)
         kedro_runs = KedroRuns(
             kedro_run=kedro_run_resource,
             hook_manager=self._context._hook_manager,

@@ -168,6 +168,22 @@ Node 'clean' returned the keys '2024-03-02' for 'clean_sales', but the run for t
 
 In a run with a key, a node that writes a partitioned dataset returns a dictionary whose only key is the key of the run. Take the key from the dictionary that the node reads, or from the partition parameter. In a range run, the message starts with `Node '...' returned N keys for '...'`, and the node returns one entry per key of the range. See [Write the nodes](use-partitions.md#write-the-nodes).
 
+### A run with no key returns keys that the definition does not hold
+
+```text
+Node 'split' returned the keys 'p9' for 'parts', which are not keys of its partition definition (static 'p1', 'p2'). Return only keys of the definition.
+```
+
+In a run with no key, a node that writes a dataset with a static or time-window definition returns only keys of that definition. A time-window definition holds the key of a period once the period has ended: a run on 2024-03-05 cannot write the key `2024-03-05` of a daily definition. Under `kedro run`, the dataset writes every key it is given. See [Write every key from a job with no key](use-partitions.md#write-every-key-from-a-job-with-no-key).
+
+### A partition key leads outside the dataset path
+
+```text
+The partition keys '../other' of 'parts' are absolute paths or have a '..' segment, so they would be stored outside the dataset path. Use keys that name a location under the path.
+```
+
+A partition is stored at the dataset `path` joined with its key. In every Dagster run, kedro-dagster rejects a key that is an absolute path or has a `..` segment, before any partition is read or written. Keys with `/` that name a sub-folder are accepted. For a dynamic definition, delete the key from the definition in the Dagster UI, and correct the node or the sensor that added it.
+
 ### An in-memory value is missing on another host
 
 ```text

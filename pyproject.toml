@@ -22,7 +22,7 @@ classifiers = [
 ]
 dependencies = [
     "kedro>=1.0.0",
-    "kedro-datasets>=1.0.0",
+    "kedro-datasets>=8.0.0",
     "dagster>=1.10,<2.0",
     "dagster-webserver",
     "dagster-dg-cli",

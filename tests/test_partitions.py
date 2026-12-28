@@ -10,14 +10,14 @@ from kedro.io import AbstractDataset, DataCatalog
 from kedro.pipeline import node, pipeline
 
 from kedro_dagster._partitions import (
-    describe_partitions_definition,
     group_nodes,
     plan_partitions,
     resolve_upstream_keys,
 )
+from kedro_dagster.constants import DEFAULT_PARTITION_PARAMS
 from kedro_dagster.datasets import DagsterNothingDataset
 from kedro_dagster.datasets.partitioned_dataset import DagsterPartitionedDataset
-from kedro_dagster.utils import DAGSTER_VERSION
+from kedro_dagster.utils import DAGSTER_VERSION, describe_partitions_definition
 
 DAILY = {"type": "DailyPartitionsDefinition", "start_date": "2024-01-01"}
 WEEKLY = {"type": "WeeklyPartitionsDefinition", "start_date": "2024-01-01"}
@@ -86,8 +86,8 @@ def _catalog(**datasets) -> DataCatalog:
     return DataCatalog(datasets=datasets)
 
 
-def _group(nodes, catalog, **kwargs):
-    return group_nodes(pipeline(nodes), catalog, **kwargs)
+def _group(nodes, catalog, partition_params=DEFAULT_PARTITION_PARAMS, **kwargs):
+    return group_nodes(pipeline(nodes), catalog, partition_params, **kwargs)
 
 
 def _daily():
@@ -193,7 +193,7 @@ class TestLinkedNodes:
             _catalog(raw=_partitioned(DAILY), features=_partitioned(DAILY), model=MlflowModelTrackingDataset()),
         )
         assert grouping.groups["evaluate"] == _daily()
-        assert grouping.linked_set("evaluate") == {"train", "evaluate"}
+        assert frozenset({"train", "evaluate"}) in grouping.linked_sets
 
     def test_marker_written_by_a_per_key_node(self):
         grouping = _group(
@@ -412,8 +412,9 @@ def _weekly_def(start_date="2024-06-02", **kwargs):
 
 
 class TestResolveUpstreamKeys:
-    def test_same_key(self):
-        assert _keys(_daily_def(), _daily_def(), None, ["2024-06-05"]) == (["2024-06-05"], [])
+    @pytest.mark.parametrize("mapping", [None, dg.IdentityPartitionMapping()], ids=["default", "identity"])
+    def test_same_key(self, mapping):
+        assert _keys(_daily_def(), _daily_def(), mapping, ["2024-06-05"]) == (["2024-06-05"], [])
 
     def test_renamed_static_key(self):
         mapping = dg.StaticPartitionMapping({"1.csv": "10.csv", "2.csv": "20.csv"})
@@ -506,9 +507,6 @@ class TestResolveUpstreamKeys:
     def test_identity_between_equal_static_definitions(self):
         partitions_def = dg.StaticPartitionsDefinition(["eu", "us"])
         assert _keys(partitions_def, dg.StaticPartitionsDefinition(["eu", "us"]), None, ["us"]) == (["us"], [])
-
-    def test_identity_between_equal_daily_definitions(self):
-        assert _keys(_daily_def(), _daily_def(), dg.IdentityPartitionMapping(), ["2024-06-11"]) == (["2024-06-11"], [])
 
     def test_identity_between_dynamic_definitions_lists_no_key(self, monkeypatch):
         instance = dg.DagsterInstance.ephemeral()
@@ -642,6 +640,15 @@ class TestPlanPartitions:
             _catalog(raw=_partitioned(DAILY, {"cleaned": IDENTITY}), cleaned=_partitioned(WEEKLY)),
         )
         for text in ("'clean'", "'raw'", "Weekly", "TimeWindowPartitionMapping"):
+            assert text in message
+
+    def test_identity_between_a_static_and_a_dynamic_definition(self):
+        dynamic = {"type": "DynamicPartitionsDefinition", "name": "files"}
+        message = _plan_error(
+            [node(_identity, "raw", "cleaned", name="clean")],
+            _catalog(raw=_partitioned(dynamic, {"cleaned": IDENTITY}), cleaned=_partitioned(STATIC)),
+        )
+        for text in ("'clean'", "'raw'", "IdentityPartitionMapping", "two definitions of the same kind"):
             assert text in message
 
     def test_time_window_mapping_that_allows_nonexistent_partitions(self):

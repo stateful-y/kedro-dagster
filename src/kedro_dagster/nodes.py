@@ -4,9 +4,10 @@ This module provides the `kedro_dagster.nodes.NodeTranslator`
 which is responsible for turning Kedro nodes into Dagster runtime primitives:
 
 - Ops that can be composed in a Dagster graph-based job
-- Multi-assets that represent the materialization of a Kedro node's outputs
+- Graph-backed assets, one per linked set of nodes, whose outputs are the
+  persisted datasets that the set writes
 
-It also encapsulates partition-awareness and coordinates Kedro hooks around
+It also applies the load-time partition plan and coordinates Kedro hooks around
 node execution so that existing Kedro projects behave the same when executed
 via Dagster.
 """
@@ -23,7 +24,7 @@ from kedro_dagster._partitions import partition_param_values, plan_partitions, r
 from kedro_dagster.catalog import KEDRO_MEMORY_IO_MANAGER_KEY
 from kedro_dagster.constants import NOTHING_OUTPUT
 from kedro_dagster.datasets.partitioned_dataset import DagsterPartitionedDataset
-from kedro_dagster.execution import KedroAsset, KedroRuns, _is_range_run, check_pipeline_hooks_ran
+from kedro_dagster.execution import KedroAsset, KedroRuns, check_pipeline_hooks_ran, is_range_run
 from kedro_dagster.utils import (
     _create_pydantic_model_from_dict,
     _get_node_group_name,
@@ -58,11 +59,12 @@ class NodeTranslator:
     - `kedro_dagster.nodes.NodeTranslator.create_op` wraps a Kedro
       node function within a Dagster op for use inside graph-based jobs (used by
       `kedro_dagster.pipelines.PipelineTranslator`).
-    - `kedro_dagster.nodes.NodeTranslator.create_asset` wraps a
-      Kedro node as a Dagster multi-asset, one output per Kedro dataset.
+    - `kedro_dagster.nodes.NodeTranslator.create_asset` builds the
+      graph-backed asset of a linked set of nodes, with one output per persisted
+      dataset that the set writes.
 
-    Partitioned datasets are handled by propagating Dagster partitions through
-    the op/asset definitions and by passing partition mappings as needed.
+    Partitions come from the load-time partition plan: it gives each asset its
+    partition definition and each read of a partitioned dataset its mapping.
 
     Parameters
     ----------
@@ -83,6 +85,9 @@ class NodeTranslator:
         Optional MLflow configuration from the Kedro context.
     partition_plan : PartitionPlan or None
         Result of the load-time partition step: groups, asset plans and resolved mappings.
+    kedro_runs : KedroRuns or None, optional
+        Object in which `create_asset` records the `KedroAsset` of each asset. A new
+        one is created when omitted.
 
     See Also
     --------
@@ -115,7 +120,7 @@ class NodeTranslator:
         self._env = env
         self._mlflow_config = mlflow_config
         self._partition_plan = partition_plan
-        # Outputs of asset graph nodes that no node of the same graph reads (see `_unread_outputs`).
+        # Outputs of asset graph nodes that no node of the same graph reads (see `_unread_outputs_of`).
         self._unread_outputs: set[str] = set()
 
     def _get_node_parameters_config(self, node: "Node") -> dg.Config:
@@ -198,7 +203,7 @@ class NodeTranslator:
         description = f"Kedro dataset `{dataset_name}`, written by node `{node.name}`."
         group_name = _get_node_group_name(node)
         # The values of in-memory datasets go through kedro_memory_io_manager when it is
-        # registered (design D15), and never through the `io_manager` resource.
+        # registered, and never through the `io_manager` resource.
         io_manager_key = (
             KEDRO_MEMORY_IO_MANAGER_KEY if KEDRO_MEMORY_IO_MANAGER_KEY in self._named_resources else "io_manager"
         )
@@ -284,7 +289,7 @@ class NodeTranslator:
         See Also
         --------
         `kedro_dagster.nodes.NodeTranslator.create_asset` :
-            Alternative translation as a Dagster multi-asset.
+            Builds the graph-backed asset of a linked set of nodes from these ops.
         `kedro_dagster.pipelines.PipelineTranslator.translate_pipeline` :
             Consumes the ops produced here.
         """
@@ -456,7 +461,7 @@ class NodeTranslator:
                     partitions: list[str | None] = [None]
                     if context.has_partition_key:
                         partitions = [context.partition_key]
-                    elif _is_range_run(context.run_tags):
+                    elif is_range_run(context.run_tags):
                         # A range run. `has_partition_key_range` raises on a built context of Dagster 1.10.
                         partitions = list(context.partition_keys)
                     for partition in partitions:
@@ -524,13 +529,6 @@ class NodeTranslator:
         if isinstance(dataset, DagsterPartitionedDataset):
             return dataset._get_partitions_definition()
         return None
-
-    def _asset_partitions_def(self, dataset_name: str) -> dg.PartitionsDefinition | None:
-        """Return the partition definition of the asset of a persisted dataset."""
-        asset_plan = self._plan().dataset_assets.get(dataset_name)
-        if asset_plan is not None:
-            return asset_plan.partitions_def
-        return self._spec_partitions_def(dataset_name)
 
     def create_asset_spec(self, dataset_name: str) -> dg.AssetSpec:
         """Create the asset specification of a persisted dataset that no translated node writes.
@@ -681,7 +679,11 @@ class NodeTranslator:
         partition_mappings: dict[str, dg.PartitionMapping] = {}
         if asset_plan.partitions_def is not None:
             for dataset in graph_inputs:
-                if self._asset_partitions_def(dataset) is None:
+                upstream_plan = plan.dataset_assets.get(dataset)
+                upstream_def = (
+                    upstream_plan.partitions_def if upstream_plan is not None else self._spec_partitions_def(dataset)
+                )
+                if upstream_def is None:
                     continue
                 mapping = next(
                     (plan.mappings[(node.name, dataset)] for node in nodes if (node.name, dataset) in plan.mappings),
@@ -701,9 +703,9 @@ class NodeTranslator:
             group_names[output_name] = params["group_name"]
             tags[output_name] = {f"dagster/kind/{kind}": "" for kind in sorted(params["kinds"])}
 
-        maxima = [plan.range_maxima[name] for name in asset_plan.nodes if name in plan.range_maxima]
+        maxima = [plan.range_maxima[node.name] for node in nodes if node.name in plan.range_maxima]
         backfill_policy = None
-        if asset_plan.partitions_def is not None and len(maxima) == len(asset_plan.nodes):
+        if asset_plan.partitions_def is not None and len(maxima) == len(nodes):
             backfill_policy = dg.BackfillPolicy.multi_run(max_partitions_per_run=min(maxima))
 
         asset = dg.AssetsDefinition.from_graph(

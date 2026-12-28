@@ -331,20 +331,6 @@ def kedro_project_multiple_outputs_dict_local(project_scenario_factory) -> Kedro
 
 
 @fixture(scope="function")
-def kedro_project_exec_filebacked_output2_memory_base(project_scenario_factory) -> KedroProjectOptions:
-    opts = options_exec_filebacked(env="base")
-    opts.catalog["output2_ds"] = {"type": "MemoryDataset"}
-    return project_scenario_factory(opts, project_name="kedro-project-exec-filebacked-output2-memory-base")
-
-
-@fixture(scope="function")
-def kedro_project_exec_filebacked_output2_memory_local(project_scenario_factory) -> KedroProjectOptions:
-    opts = options_exec_filebacked(env="local")
-    opts.catalog["output2_ds"] = {"type": "MemoryDataset"}
-    return project_scenario_factory(opts, project_name="kedro-project-exec-filebacked-output2-memory-local")
-
-
-@fixture(scope="function")
 def kedro_project_multi_executors_base(project_scenario_factory) -> KedroProjectOptions:
     dagster_cfg = {
         "executors": dagster_executors_config(),

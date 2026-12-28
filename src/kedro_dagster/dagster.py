@@ -13,11 +13,12 @@ from typing import TYPE_CHECKING, Any
 
 import dagster as dg
 
-from kedro_dagster._partitions import describe_partitions_definition
 from kedro_dagster.config import (
     EXECUTOR_MAP,
     ExecutorOptions,
 )
+from kedro_dagster.config.models import SCHEDULE_OFFSET_FIELDS
+from kedro_dagster.utils import describe_partitions_definition
 
 if TYPE_CHECKING:
     from kedro_dagster.config import KedroDagsterConfig
@@ -209,8 +210,14 @@ class ExecutorCreator:
         return named_executors
 
 
-SCHEDULE_OFFSET_FIELDS = ("minute_of_hour", "hour_of_day", "day_of_week", "day_of_month")
-"""Fields of a schedule that set the time of the runs of a job with a time-window definition."""
+def _with_metadata(schedule: dg.ScheduleDefinition, metadata: dict[str, Any] | None) -> dg.ScheduleDefinition:
+    """Return a schedule with the metadata of its options.
+
+    ``build_schedule_from_partitioned_job`` drops ``metadata`` for an op job, so it
+    is set on the built schedule.
+    """
+    return schedule.with_attributes(metadata=metadata) if metadata else schedule
+
 
 # Keyed by the name of the `schedule_type` of a time-window definition. A definition that Dagster
 # does not classify, such as one every six hours, has no schedule type and takes no offset field.
@@ -343,7 +350,8 @@ class ScheduleCreator:
         job = self._named_jobs[job_name]
         partitions_def = job.partitions_def
         offsets = {field: options[field] for field in SCHEDULE_OFFSET_FIELDS if options[field] is not None}
-        common: dict[str, Any] = {"name": name, "description": options["description"], "metadata": options["metadata"]}
+        common: dict[str, Any] = {"name": name, "description": options["description"]}
+        metadata = options["metadata"]
 
         if partitions_def is None:
             if options["cron_schedule"] is None:
@@ -361,6 +369,7 @@ class ScheduleCreator:
                 job=job,
                 cron_schedule=options["cron_schedule"],
                 execution_timezone=options["execution_timezone"],
+                metadata=metadata,
                 **common,
             )
 
@@ -387,7 +396,7 @@ class ScheduleCreator:
                     f"{label} sets {_quote_fields(rejected)}, which does not apply to job '{job_name}': it runs per "
                     f"key of {described}, whose schedule {accepts}."
                 )
-            return dg.build_schedule_from_partitioned_job(job, **offsets, **common)
+            return _with_metadata(dg.build_schedule_from_partitioned_job(job, **offsets, **common), metadata)
 
         if isinstance(partitions_def, dg.StaticPartitionsDefinition):
             if options["cron_schedule"] is None:
@@ -401,11 +410,14 @@ class ScheduleCreator:
                     f"partition definition. Job '{job_name}' runs per key of {described}: set the time of its runs "
                     "with `cron_schedule`."
                 )
-            return dg.build_schedule_from_partitioned_job(
-                job,
-                cron_schedule=options["cron_schedule"],
-                execution_timezone=options["execution_timezone"],
-                **common,
+            return _with_metadata(
+                dg.build_schedule_from_partitioned_job(
+                    job,
+                    cron_schedule=options["cron_schedule"],
+                    execution_timezone=options["execution_timezone"],
+                    **common,
+                ),
+                metadata,
             )
 
         raise ValueError(

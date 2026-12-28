@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from kedro_dagster.constants import DEFAULT_MAX_KEYS_PER_RUN, DEFAULT_PARTITION_PARAMS
+
 if TYPE_CHECKING:
     from kedro.framework.context import KedroContext
 
@@ -925,6 +927,10 @@ EXECUTOR_MAP: dict[str, ExecutorRegistration] = {
 }
 
 
+SCHEDULE_OFFSET_FIELDS = ("minute_of_hour", "hour_of_day", "day_of_week", "day_of_month")
+"""Fields of a schedule that set the time of the runs of a job with a time-window definition."""
+
+
 class ScheduleOptions(BaseModel):
     """Options for defining Dagster schedules.
 
@@ -1139,9 +1145,9 @@ class PartitionParamsOptions(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    key: str = "partition_key"
-    start: str = "partition_start"
-    end: str = "partition_end"
+    key: str = DEFAULT_PARTITION_PARAMS[0]
+    start: str = DEFAULT_PARTITION_PARAMS[1]
+    end: str = DEFAULT_PARTITION_PARAMS[2]
 
     @model_validator(mode="after")
     def _check_distinct_names(self) -> "PartitionParamsOptions":
@@ -1253,8 +1259,8 @@ class RangeRunsOptions(BaseModel):
 
     Parameters
     ----------
-    max_keys_per_run : int or None
-        Project default for the nodes that opt in. ``None`` keeps 31.
+    max_keys_per_run : int
+        Project default for the nodes that opt in. Defaults to 31.
     nodes : dict[str, RangeRunNodeOptions]
         Settings of single nodes, by Kedro node name, such as ``eu.load_sales``
         for a namespaced node. Each node must be held by a registered pipeline
@@ -1278,7 +1284,7 @@ class RangeRunsOptions(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    max_keys_per_run: MaxKeysPerRun | None = None
+    max_keys_per_run: MaxKeysPerRun = DEFAULT_MAX_KEYS_PER_RUN
     nodes: dict[str, RangeRunNodeOptions] = Field(default_factory=dict)
 
 

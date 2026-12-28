@@ -584,7 +584,7 @@ def range_run(monkeypatch):
 
     def set_range(start, end):
         key_range = dg.PartitionKeyRange(start, end)
-        monkeypatch.setattr(catalog_module, "step_partition_key_range", lambda context: key_range)
+        monkeypatch.setattr(catalog_module, "_get_step_partition_key_range", lambda context: key_range)
 
     return set_range
 
@@ -713,6 +713,31 @@ class TestReadCheck:
         assert "'weekly_agg'" in str(error.value)
         assert "'2024-06-09'" in str(error.value)
 
+    @pytest.mark.parametrize("allow_missing", [False, True])
+    def test_static_mapping_that_selects_no_key(self, tmp_path, allow_missing):
+        mapping = {"type": "StaticPartitionMapping", "downstream_partition_keys_by_upstream_partition_key": {"a": "p1"}}
+        raw = _partitioned(
+            tmp_path / "raw",
+            {"type": "StaticPartitionsDefinition", "partition_keys": ["a"]},
+            partition_mapping={"cleaned": mapping},
+            allow_missing_partitions=True,
+        )
+        manager, _ = _translate(
+            [node(_identity, "raw", "cleaned", name="clean")],
+            {"raw": raw, "cleaned": _partitioned(tmp_path / "c", STATIC)},
+        )
+        # The load-time plan rejects this mapping unless missing partitions are allowed. The read check
+        # is the second line of defence, for a dataset whose option changes after the project loaded.
+        raw._allow_missing_partitions = allow_missing
+        if allow_missing:
+            assert manager("raw").load_input(_input_context("clean", "p2")) == {}
+            return
+        with pytest.raises(ValueError) as error:
+            manager("raw").load_input(_input_context("clean", "p2"))
+        message = str(error.value)
+        for text in ("'clean'", "'raw'", "the run key 'p2'", "the partition mapping selects none"):
+            assert text in message
+
     def test_first_key_with_an_offset_of_minus_one_day_reads_nothing(self, tmp_path):
         raw = _partitioned(tmp_path / "raw", DAILY, partition_mapping={"cleaned": OFFSET})
         manager, _ = _translate(
@@ -761,6 +786,71 @@ class TestWriteCheck:
         assert (tmp_path / "cleaned" / "2024-06-05.csv").is_file()
         assert _events(first) == [("base/cleaned", "2024-06-05")]
         assert not (tmp_path / "flags").exists()
+
+
+class TestKeyCheckOfARunWithNoKey:
+    """A Dagster run with no key writes only keys of a static or time-window definition, and never a key
+    that would be stored outside the dataset path.
+    """
+
+    def _split(self, tmp_path, definition):
+        datasets = {"archive": _Stored(), "parts": _partitioned(tmp_path / "parts", definition)}
+        manager, _ = _translate([node(_identity, "archive", "parts", name="split")], datasets)
+        return manager("parts")
+
+    def test_key_outside_a_static_definition_fails_before_any_file_is_written(self, tmp_path):
+        context = _output_context("split")
+        with pytest.raises(ValueError) as error:
+            self._split(tmp_path, STATIC).handle_output(context, {"p1": _frame(1), "p9": _frame(9)})
+        message = str(error.value)
+        for text in ("'split'", "'parts'", "'p9'", "static 'p1', 'p2'"):
+            assert text in message
+        assert not (tmp_path / "parts").exists()
+        assert _events(context) == []
+
+    def test_key_of_a_day_that_has_not_ended_fails(self, tmp_path):
+        today = datetime.datetime.now(tz=datetime.UTC).strftime("%Y-%m-%d")
+        with pytest.raises(ValueError) as error:
+            self._split(tmp_path, DAILY).handle_output(_output_context("split"), {today: _frame(1)})
+        assert f"'{today}'" in str(error.value)
+        assert not (tmp_path / "parts").exists()
+
+    @pytest.mark.parametrize("key", ["../other", "/tmp/other", "a/../../other", "C:\\other"])
+    def test_key_outside_the_dataset_path_fails_before_any_file_is_written(self, tmp_path, key):
+        dynamic = {"type": "DynamicPartitionsDefinition", "name": "files"}
+        manager = self._split(tmp_path / "data", dynamic)
+        with pytest.raises(ValueError) as error:
+            manager.handle_output(_output_context("split"), {"f1": _frame(1), key: _frame(2)})
+        message = str(error.value)
+        # The traceback keeps the output context, whose instance logs errors if it is collected late.
+        del error
+        for text in (f"'{key}'", "'parts'", "outside the dataset path"):
+            assert text in message
+        assert not (tmp_path / "data" / "parts").exists()
+        assert not (tmp_path / "other").exists()
+
+    def test_key_with_a_sub_folder_is_written(self, tmp_path):
+        dynamic = {"type": "DynamicPartitionsDefinition", "name": "files"}
+        self._split(tmp_path, dynamic).handle_output(_output_context("split"), {"2024/f1": _frame(1)})
+        assert (tmp_path / "parts" / "2024" / "f1.csv").is_file()
+
+    def test_dynamic_key_without_an_instance_is_written_and_not_registered(self, tmp_path):
+        dynamic = {"type": "DynamicPartitionsDefinition", "name": "files"}
+        self._split(tmp_path, dynamic).handle_output(_output_context("split"), {"f1": _frame(1)})
+        assert (tmp_path / "parts" / "f1.csv").is_file()
+
+
+def test_keyed_run_of_a_dynamic_key_outside_the_dataset_path_fails(tmp_path, instance):
+    """A dynamic key added through the Dagster UI or API cannot read or write outside the dataset path."""
+    dynamic = {"type": "DynamicPartitionsDefinition", "name": "files"}
+    datasets = {"raw": _partitioned(tmp_path / "raw", dynamic), "cleaned": _partitioned(tmp_path / "cleaned", dynamic)}
+    manager, _ = _translate([node(_identity, "raw", "cleaned", name="clean")], datasets)
+    instance.add_dynamic_partitions("files", ["../other"])
+    with pytest.raises(ValueError, match="outside the dataset path"):
+        manager("raw").load_input(_input_context("clean", "../other", instance=instance))
+    with pytest.raises(ValueError, match="outside the dataset path"):
+        manager("cleaned").handle_output(_output_context("clean", "../other"), {"../other": _frame(1)})
+    assert not (tmp_path / "other.csv").exists()
 
 
 class TestMaterializations:
@@ -886,6 +976,9 @@ def test_keys_written_to_a_dynamic_definition_by_a_run_with_no_key_are_registere
     instance = dg.DagsterInstance.ephemeral()
     assert split_job.execute_in_process(instance=instance).success
     assert sorted(instance.get_dynamic_partitions("files")) == ["f1", "f2"]
+    # A second run that writes the same keys registers nothing new.
+    assert split_job.execute_in_process(instance=instance).success
+    assert sorted(instance.get_dynamic_partitions("files")) == ["f1", "f2"]
 
 
 class TestUnpartitionedDatasetsInKeyedRuns:
@@ -985,13 +1078,11 @@ class TestKedroMemoryIOManager:
         manager = self._manager("memory://kedro-dagster-test")
         assert self._roundtrip(manager, self._output(run_id="memory-run")) == {"mean": 2.0}
 
-    def test_no_base_path_stores_under_the_instance_storage_folder(self, tmp_path):
-        (tmp_path / "home").mkdir()
-        with dg.instance_for_test(temp_dir=str(tmp_path / "home")) as instance:
-            manager = self._manager(instance=instance)
-            manager.handle_output(self._output(), {"mean": 2.0})
-            stored = Path(instance.storage_directory()) / "run-1" / "clean" / "stats.pickle"
-            assert stored.is_file()
+    def test_no_base_path_stores_under_the_instance_storage_folder(self, instance):
+        manager = self._manager(instance=instance)
+        manager.handle_output(self._output(), {"mean": 2.0})
+        stored = Path(instance.storage_directory()) / "run-1" / "clean" / "stats.pickle"
+        assert stored.is_file()
 
     def test_missing_value_names_the_dataset_the_path_and_the_setting(self, tmp_path):
         manager = self._manager(str(tmp_path))

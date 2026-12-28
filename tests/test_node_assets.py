@@ -414,6 +414,30 @@ class TestBackfillPolicy:
         policy = _load(options).named_assets["clean_set"].backfill_policy
         assert policy == dg.BackfillPolicy.multi_run(max_partitions_per_run=9)
 
+    def test_node_left_out_of_the_graph_does_not_count(self, project_scenario_factory):
+        registry = _tagged_registry("in_memory_output", "clean", "score")
+        registry = registry.replace(
+            "def register_pipelines():",
+            "def log_stats(sales_stats):\n    return None\n\n\ndef register_pipelines():",
+        ).replace(
+            'name="score", tags=["kedro_dagster.range"]),',
+            'name="score", tags=["kedro_dagster.range"]),\n        node(log_stats, "sales_stats", None, name="log_stats"),',
+        )
+        assert 'name="log_stats"' in registry
+        options = _scenario(
+            project_scenario_factory,
+            "in_memory_output",
+            "range-left-out",
+            registry=registry,
+            dagster_update={"range_runs": {"max_keys_per_run": 7}},
+        )
+        location = _load(options)
+        # `log_stats` writes nothing, so the graph leaves it out, and the asset run never executes it.
+        assert "log_stats" not in location.kedro_runs.range_maxima
+        assert location.named_assets["clean_set"].backfill_policy == dg.BackfillPolicy.multi_run(
+            max_partitions_per_run=7
+        )
+
     def test_set_with_a_node_that_did_not_opt_in_runs_one_key_per_run(self, project_scenario_factory):
         options = _scenario(
             project_scenario_factory,

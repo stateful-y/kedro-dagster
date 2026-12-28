@@ -245,6 +245,8 @@ memory_storage:
 | `base_path` | The storage folder of the Dagster instance | A local folder or an fsspec URL (`s3://`, `gs://`, `abfs://`). Values are stored under `<base_path>/<run id>/<step key>/`. A relative folder is relative to the working directory of each process, as for the paths of the catalog. |
 | `credentials` | None: fsspec reads credentials from the environment of the process | The name of an entry of `credentials.yml`, passed to fsspec as storage options. Needs `base_path`. |
 
+The values are stored with `pickle`, and loading a pickle file runs the code it holds. Give write access to the storage under `base_path` to the Dagster deployment only.
+
 An executor whose steps run on other hosts or containers needs a `base_path` that every step can reach: `docker_executor`, `k8s_job_executor`, `celery_executor`, `celery_docker_executor`, `celery_k8s_job_executor`, and `dask_executor` when it connects to a remote scheduler. With the default, each step writes to the storage folder of its own host or container, and a step that reads a value fails with a message that names the dataset, the path it looked up and `memory_storage.base_path`.
 
 `credentials` names an entry of `credentials.yml`, because `dagster.yml` does not resolve environment variables. Kedro-Dagster loads the entry when the project loads and gives it to the IO manager outside its Dagster configuration, so the Dagster UI does not show it. Loading fails when no entry has that name. The entry can hold keys and connection options, read with `${oc.env:...}`:

@@ -198,7 +198,7 @@ An output with no catalog entry stays in memory. Its reader is linked to its wri
 
 ### Write every key from a job with no key
 
-A node that reads no partitioned dataset and writes one runs with no key. It writes every key it returns, so one run fills the dataset. The asset of the dataset has no partitions: each run records one materialization with no key, and its `written_keys` metadata lists the keys the node wrote.
+A node that reads no partitioned dataset and writes one runs with no key. It writes every key it returns, so one run fills the dataset. Each key must be a key of a static or time-window definition: a daily definition holds the key of a day once the day has ended. A dynamic definition accepts any key and registers the new ones. The asset of the dataset has no partitions: each run records one materialization with no key, and its `written_keys` metadata lists the keys the node wrote.
 
 ```yaml title="catalog.yml"
 --8<-- "tests/scenarios/partitions/writer_of_all_keys/catalog.yml"
@@ -210,7 +210,7 @@ A node that reads no partitioned dataset and writes one runs with no key. It wri
 
 ### Read every key from a job with no key
 
-A **collector** reads a partitioned dataset and writes no partitioned dataset. It runs with no key and receives every stored partition:
+A **collector** reads a partitioned dataset, writes no partitioned dataset and does not declare the partition key parameter. It runs with no key and receives every stored partition:
 
 ```yaml title="catalog.yml"
 --8<-- "tests/scenarios/partitions/collector/catalog.yml"
@@ -342,6 +342,7 @@ The message names each cause that applies. A run that executes part of a job, su
 | Linked to such a node by an in-memory dataset | Same job as that node | One key per run, by a backfill |
 | Reads no partitioned dataset, writes one | Job with no key | All keys at once, by one run |
 | Reads a partitioned dataset, writes none | Job with no key | No partitioned output |
+| Reads a partitioned dataset, writes none, declares the key parameter | Job of the definition it reads | No partitioned output |
 
 - A job backfill runs one key per run. An asset backfill of nodes that carry the tag `kedro_dagster.range` runs several keys per run: see [Process a range of keys in one run](#process-a-range-of-keys-in-one-run).
 - A dataset that no declared job writes can still be launched from its asset page. The asset page names the job that writes the dataset, if one does.

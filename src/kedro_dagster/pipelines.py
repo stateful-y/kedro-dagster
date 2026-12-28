@@ -185,8 +185,13 @@ class PipelineTranslator:
                         asset_key = get_asset_key_from_dataset_name(dataset_name, self._env)
                         io_manager_key = f"{self._env}__{asset_name}_io_manager"
                         if io_manager_key not in self._named_resources:
-                            # An in-memory input has no Kedro IO manager.
-                            io_manager_key = "io_manager"
+                            # An in-memory input has no Kedro IO manager. Its value goes through
+                            # kedro_memory_io_manager when it is registered, as in the node ops.
+                            io_manager_key = (
+                                KEDRO_MEMORY_IO_MANAGER_KEY
+                                if KEDRO_MEMORY_IO_MANAGER_KEY in self._named_resources
+                                else "io_manager"
+                            )
                         materialized_in_assets[asset_name] = dg.AssetSpec(key=asset_key).with_io_manager_key(
                             io_manager_key
                         )

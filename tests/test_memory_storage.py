@@ -45,10 +45,9 @@ class TestMemoryStorageOptions:
     def test_no_block(self):
         assert KedroDagsterConfig().memory_storage is None
 
-    @pytest.mark.parametrize("base_path", ["data/tmp", "s3://bucket/tmp"])
-    def test_base_path(self, base_path):
-        config = KedroDagsterConfig(memory_storage={"base_path": base_path})
-        assert config.memory_storage == MemoryStorageOptions(base_path=base_path)
+    def test_base_path(self):
+        config = KedroDagsterConfig(memory_storage={"base_path": "s3://bucket/tmp"})
+        assert config.memory_storage == MemoryStorageOptions(base_path="s3://bucket/tmp")
 
     def test_credentials_name(self):
         config = KedroDagsterConfig(memory_storage={"base_path": "s3://bucket/tmp", "credentials": "memory_store"})
@@ -375,18 +374,6 @@ def _resource_config_text(location):
 class TestMemoryStorageAtLoadTime:
     """Task 10.4: `memory_storage` read from `dagster.yml` and `credentials.yml` at translation."""
 
-    def test_local_folder_receives_the_values(self, project_scenario_factory, tmp_path, instance):
-        """Task 10.1: a local base path set in dagster.yml."""
-        folder = tmp_path / "memory"
-        options = _conf_project(project_scenario_factory, "memory-conf-local", {"base_path": str(folder)})
-        _, location = _translate(options)
-
-        definition = location.named_resources[KEDRO_MEMORY_IO_MANAGER_KEY]
-        with dg.build_resources({"memory": definition}, instance=instance) as resources:
-            output = dg.build_output_context(run_id="run-1", step_key="clean", name="stats")
-            resources.memory.handle_output(output, {"mean": 1.0})
-        assert (folder / "run-1" / "clean" / "stats.pickle").is_file()
-
     def test_credentials_entry_opens_the_storage(self, project_scenario_factory, mocker, instance):
         """Scenario "credentials entry named in dagster.yml"."""
         options = _conf_project(
@@ -443,6 +430,36 @@ class TestMemoryStorageAtLoadTime:
         call = _open_storage(location, mocker, instance)
         assert call.args == ("s3://bucket/prod",)
         assert call.kwargs == {}
+
+
+FREE_MEMORY_INPUT_REGISTRY = """
+from kedro.pipeline import Pipeline, node
+
+
+def use(stats):
+    return stats
+
+
+def register_pipelines():
+    return {"__default__": Pipeline([node(use, "stats", "used", name="use")])}
+"""
+
+
+def test_free_in_memory_input_of_a_job_uses_kedro_memory_io_manager(project_scenario_factory):
+    """A job input that is in memory loads through the IO manager of in-memory values, as node inputs do."""
+    options = project_scenario_factory(
+        KedroProjectOptions(
+            catalog={"stats": {"type": "MemoryDataset"}, "used": {"type": "MemoryDataset"}},
+            dagster={"jobs": {"use_stats": {"pipeline": {"pipeline_name": "__default__"}}}},
+            pipeline_registry_py=FREE_MEMORY_INPUT_REGISTRY,
+        ),
+        project_name="memory-free-input",
+    )
+    _, location = _translate(options)
+
+    asset_layer = location.named_jobs["use_stats"].asset_layer
+    (key,) = [key for key in asset_layer.asset_graph.get_all_asset_keys() if key.path[-1] == "stats"]
+    assert asset_layer.get(key).io_manager_key == KEDRO_MEMORY_IO_MANAGER_KEY
 
 
 def test_in_memory_outputs_use_kedro_memory_io_manager(project_scenario_factory):

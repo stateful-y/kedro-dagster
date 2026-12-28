@@ -24,7 +24,7 @@ partition key, before any hook fires. `materialize` also refuses a selection
 that holds part of one asset definition, or assets of more than one partition
 group.
 
-Both add the run tag ``kedro_dagster/pipeline_hooks``. The node ops of these
+All three add the run tag ``kedro_dagster/pipeline_hooks``. The node ops of these
 jobs check that tag and fail when it is missing, so that a run never executes
 nodes without its pipeline hooks.
 
@@ -48,9 +48,8 @@ from dagster._core.storage.tags import (
     PARTITION_NAME_TAG,
 )
 
-from kedro_dagster._partitions import describe_partitions_definition
 from kedro_dagster.constants import RANGE_TAG
-from kedro_dagster.utils import KEDRO_VERSION
+from kedro_dagster.utils import KEDRO_VERSION, describe_partitions_definition
 
 if TYPE_CHECKING:
     from dagster._core.events import DagsterEvent
@@ -140,8 +139,9 @@ class KedroRuns:
     data of the project, `kedro_dagster.pipelines.PipelineTranslator` fills
     ``jobs`` and `kedro_dagster.nodes.NodeTranslator` fills ``assets``. It is
     complete when ``KedroProjectTranslator.to_dagster`` returns it as
-    ``DagsterCodeLocation.kedro_runs``. `kedro_dagster.execution.with_kedro_hooks`
-    and `kedro_dagster.execution.execute_in_process` read it.
+    ``DagsterCodeLocation.kedro_runs``. `kedro_dagster.execution.with_kedro_hooks`,
+    `kedro_dagster.execution.execute_in_process` and
+    `kedro_dagster.execution.materialize` read it.
 
     Attributes
     ----------
@@ -211,8 +211,19 @@ def _missing_asset_key_message(assets: Sequence[KedroAsset], tags: Mapping[str, 
     )
 
 
-def _is_range_run(tags: Mapping[str, str]) -> bool:
-    """Whether a run has both range tags and no ``dagster/partition`` tag."""
+def is_range_run(tags: Mapping[str, str]) -> bool:
+    """Return whether a run covers a range of partition keys.
+
+    Parameters
+    ----------
+    tags : Mapping[str, str]
+        Tags of the Dagster run.
+
+    Returns
+    -------
+    bool
+        `True` when the run has both range tags and no ``dagster/partition`` tag.
+    """
     return PARTITION_NAME_TAG not in tags and _has_key(tags)
 
 
@@ -233,10 +244,9 @@ def _range_definition_message(
         )
     invalid = [key for key in dict.fromkeys((start, end)) if not partitions_def.has_partition_key(key)]
     if invalid:
-        return (
-            f"{covered}, but {', '.join(repr(key) for key in invalid)} is not a key of that definition. "
-            "Give two keys of the definition."
-        )
+        named = " and ".join(repr(key) for key in invalid)
+        verb = "is not a key" if len(invalid) == 1 else "are not keys"
+        return f"{covered}, but {named} {verb} of that definition. Give two keys of the definition."
     if not partitions_def.get_partition_keys_in_range(dg.PartitionKeyRange(start, end)):
         return f"{covered}, but the start comes after the end. Give the earlier key as the start."
     return None
@@ -256,7 +266,7 @@ def _range_run_message(
     opts in to range runs, and the range holds at most the smallest maximum of
     the nodes. ``pipeline`` holds the nodes that the run executes.
     """
-    if not _is_range_run(tags):
+    if not is_range_run(tags):
         return None
     start, end = tags[ASSET_PARTITION_RANGE_START_TAG], tags[ASSET_PARTITION_RANGE_END_TAG]
     nodes = pipeline.nodes
@@ -514,9 +524,17 @@ class _KedroPipelineHooks:
 
     Parameters
     ----------
-    kedro_job : KedroJob
-        Kedro data of the job. For an asset run, the ``kedro_run`` resource of
-        the code location and the pipeline of the selected nodes.
+    kedro_run : ConfigurableResource
+        ``kedro_run`` resource of the run: the one of the job, the one passed to
+        `kedro_dagster.execution.execute_in_process`, or for an asset run the one of
+        the code location.
+    pipeline : Pipeline
+        Kedro pipeline of the run: the pipeline of the job, or for an asset run the
+        pipeline of the selected nodes.
+    hook_manager : PluginManager
+        Kedro hook manager.
+    catalog : CatalogProtocol
+        Kedro data catalog.
     run_config : Mapping[str, Any] or None
         Run config of the Dagster run. A ``resources.kedro_run`` entry
         overrides the run params, as it does for the ``kedro_run`` resource
@@ -530,8 +548,6 @@ class _KedroPipelineHooks:
     tags : Mapping[str, str]
         Tags of the Dagster run. The partition key, the range of keys and the
         backfill id of the run params are read from them.
-    kedro_run_def : ConfigurableResource or None, optional
-        ``kedro_run`` resource to use in place of the one of ``kedro_job``.
     run_param_overrides : Mapping[str, Any] or None, optional
         Run params that replace those of the ``kedro_run`` resource: the
         pipeline names and the node names of an asset run.
@@ -539,24 +555,25 @@ class _KedroPipelineHooks:
 
     def __init__(
         self,
-        kedro_job: KedroJob,
+        kedro_run: dg.ConfigurableResource,
+        pipeline: "Pipeline",
+        hook_manager: "PluginManager",
+        catalog: "CatalogProtocol",
         run_config: Mapping[str, Any] | None,
         dagster_run_id: str,
         tags: Mapping[str, str],
-        kedro_run_def: dg.ConfigurableResource | None = None,
         run_param_overrides: Mapping[str, Any] | None = None,
     ) -> None:
-        self._kedro_job = kedro_job
+        self._pipeline = pipeline
+        self._hook_manager = hook_manager
+        self._catalog = catalog
         self._dagster_run_id = dagster_run_id
         self._tag_params = _tag_run_params(tags)
         self._overrides = dict(run_param_overrides or {})
         self._failure: BaseException | None = None
         kedro_run_config = (run_config or {}).get("resources", {}).get("kedro_run")
         resource_config = {"kedro_run": kedro_run_config} if kedro_run_config is not None else None
-        with dg.build_resources(
-            {"kedro_run": kedro_run_def if kedro_run_def is not None else kedro_job.kedro_run},
-            resource_config=resource_config,
-        ) as resources:
+        with dg.build_resources({"kedro_run": kedro_run}, resource_config=resource_config) as resources:
             self._kedro_run = resources.kedro_run
 
     @property
@@ -572,21 +589,21 @@ class _KedroPipelineHooks:
         """Fire ``after_context_created``, ``after_catalog_created`` and ``before_pipeline_run``."""
         self._kedro_run.after_context_created_hook()
         self._kedro_run.after_catalog_created_hook()
-        self._kedro_job.hook_manager.hook.before_pipeline_run(
+        self._hook_manager.hook.before_pipeline_run(
             run_params=self.run_params,
-            pipeline=self._kedro_job.pipeline,
-            catalog=self._kedro_job.catalog,
+            pipeline=self._pipeline,
+            catalog=self._catalog,
         )
 
     def after_pipeline_run(self) -> None:
         """Fire ``after_pipeline_run``."""
         # Kedro passes the pipeline's free outputs as `run_result`. A Dagster job does not
         # return them, so the hook receives an empty dictionary.
-        self._kedro_job.hook_manager.hook.after_pipeline_run(
+        self._hook_manager.hook.after_pipeline_run(
             run_params=self.run_params,
             run_result={},
-            pipeline=self._kedro_job.pipeline,
-            catalog=self._kedro_job.catalog,
+            pipeline=self._pipeline,
+            catalog=self._catalog,
         )
 
     def on_pipeline_error(self, error: BaseException) -> None:
@@ -597,11 +614,11 @@ class _KedroPipelineHooks:
         error : BaseException
             Error that made the run fail.
         """
-        self._kedro_job.hook_manager.hook.on_pipeline_error(
+        self._hook_manager.hook.on_pipeline_error(
             error=error,
             run_params=self.run_params,
-            pipeline=self._kedro_job.pipeline,
-            catalog=self._kedro_job.catalog,
+            pipeline=self._pipeline,
+            catalog=self._catalog,
         )
 
     def record_failure(self, error: BaseException) -> None:
@@ -641,6 +658,43 @@ class _KedroPipelineHooks:
         else:
             self.after_pipeline_run()
 
+    def execute_in_process(
+        self, job: dg.JobDefinition, run_id: str, tags: Mapping[str, str] | None, execute_kwargs: Mapping[str, Any]
+    ) -> dg.ExecuteInProcessResult:
+        """Execute a job in process with the pipeline hooks around it.
+
+        The run carries the run tag ``kedro_dagster/pipeline_hooks``. The first
+        failed step, or the failed run when no step failed, is recorded so that
+        ``on_pipeline_error`` fires with it.
+
+        Parameters
+        ----------
+        job : JobDefinition
+            Job to execute.
+        run_id : str
+            Id of the Dagster run.
+        tags : Mapping[str, str] or None
+            Tags of the run, without the run tag.
+        execute_kwargs : Mapping[str, Any]
+            Other arguments of ``JobDefinition.execute_in_process``.
+
+        Returns
+        -------
+        ExecuteInProcessResult
+            Result of the run.
+        """
+        with self.around_run():
+            result = job.execute_in_process(
+                run_id=run_id, tags={**(tags or {}), PIPELINE_HOOKS_TAG: "true"}, **execute_kwargs
+            )
+            if not result.success:
+                step_failure = next((event for event in result.all_events if event.is_step_failure), None)
+                if step_failure is not None:
+                    self.record_failure(_step_failure_to_exception(step_failure))
+                else:
+                    self.record_failure(RuntimeError(f"The Dagster run {result.run_id} failed."))
+        return result
+
 
 def _asset_run_hooks(
     kedro_runs: KedroRuns,
@@ -673,14 +727,15 @@ def _asset_run_hooks(
         raise ValueError("The KedroRuns object has no `kedro_run`, `hook_manager` or `catalog` for asset runs.")
     # The nodes of a pipeline are in topological order.
     nodes = pipeline.nodes
-    kedro_job = KedroJob(
-        kedro_run=kedro_runs.kedro_run,
-        pipeline=pipeline,
-        hook_manager=kedro_runs.hook_manager,
-        catalog=kedro_runs.catalog,
-    )
     return _KedroPipelineHooks(
-        kedro_job, run_config, dagster_run_id, tags, run_param_overrides=_asset_run_params(kedro_runs, nodes)
+        kedro_runs.kedro_run,
+        pipeline,
+        kedro_runs.hook_manager,
+        kedro_runs.catalog,
+        run_config,
+        dagster_run_id,
+        tags,
+        run_param_overrides=_asset_run_params(kedro_runs, nodes),
     )
 
 
@@ -751,7 +806,7 @@ class _KedroPipelineHooksExecutor(dg.Executor):
         kedro_job = self._kedro_runs.jobs.get(dagster_run.job_name)
         if kedro_job is not None:
             message = _missing_key_message(dagster_run.job_name, kedro_job, dagster_run.tags)
-            if message is None and _is_range_run(dagster_run.tags):
+            if message is None and is_range_run(dagster_run.tags):
                 message = _range_run_message(
                     _executed_nodes(kedro_job.pipeline, execution_plan.step_keys_to_execute),
                     kedro_job.partitions_def,
@@ -767,7 +822,15 @@ class _KedroPipelineHooksExecutor(dg.Executor):
             if message is not None:
                 # Fails the run before any hook fires.
                 raise ValueError(message)
-            hooks = _KedroPipelineHooks(kedro_job, dagster_run.run_config, dagster_run.run_id, dagster_run.tags)
+            hooks = _KedroPipelineHooks(
+                kedro_job.kedro_run,
+                kedro_job.pipeline,
+                kedro_job.hook_manager,
+                kedro_job.catalog,
+                dagster_run.run_config,
+                dagster_run.run_id,
+                dagster_run.tags,
+            )
         else:
             selected = _selected_assets(self._kedro_runs, execution_plan.step_keys_to_execute)
             if not selected:
@@ -996,7 +1059,7 @@ def execute_in_process(
 
     run_tags = {**(tags or {}), **({PARTITION_NAME_TAG: partition_key} if partition_key is not None else {})}
     message = _missing_key_message(job.name, kedro_job, run_tags)
-    if message is None and _is_range_run(run_tags):
+    if message is None and is_range_run(run_tags):
         op_names = None if op_selection is None else job.get_subset(op_selection=op_selection).graph.node_names()
         message = _range_run_message(
             _executed_nodes(kedro_job.pipeline, op_names), kedro_job.partitions_def, run_tags, kedro_runs.range_maxima
@@ -1006,21 +1069,17 @@ def execute_in_process(
 
     run_config_dict = run_config.to_config_dict() if isinstance(run_config, dg.RunConfig) else run_config
     run_id = run_id or str(uuid.uuid4())
+    kedro_run = (resources or {}).get("kedro_run")
     hooks = _KedroPipelineHooks(
-        kedro_job, run_config_dict, run_id, run_tags, kedro_run_def=(resources or {}).get("kedro_run")
+        kedro_run if kedro_run is not None else kedro_job.kedro_run,
+        kedro_job.pipeline,
+        kedro_job.hook_manager,
+        kedro_job.catalog,
+        run_config_dict,
+        run_id,
+        run_tags,
     )
-    with hooks.around_run():
-        result = job.execute_in_process(
-            run_id=run_id, tags={**(tags or {}), PIPELINE_HOOKS_TAG: "true"}, **execute_kwargs
-        )
-        if not result.success:
-            step_failure = next((event for event in result.all_events if event.is_step_failure), None)
-            if step_failure is not None:
-                hooks.record_failure(_step_failure_to_exception(step_failure))
-            else:
-                hooks.record_failure(RuntimeError(f"The Dagster run {result.run_id} failed."))
-
-    return result
+    return hooks.execute_in_process(job, run_id, tags, execute_kwargs)
 
 
 EPHEMERAL_ASSET_JOB = "__kedro_dagster_ephemeral_asset_job__"
@@ -1114,6 +1173,7 @@ def materialize(
         graph_name: list(asset.nodes) for graph_name, asset in kedro_runs.assets.items() if selected & set(asset.keys)
     }
     run_tags = {**(tags or {}), **({PARTITION_NAME_TAG: partition_key} if partition_key is not None else {})}
+    run_id = run_id or str(uuid.uuid4())
     if kedro_graphs:
         message = _partial_selection_message(kedro_runs, selected) or _mixed_groups_message(
             selected,
@@ -1122,7 +1182,6 @@ def materialize(
         )
         if message is not None:
             raise ValueError(message)
-        run_id = run_id or str(uuid.uuid4())
         run_config_dict = run_config.to_config_dict() if isinstance(run_config, dg.RunConfig) else run_config
         # Raises when a partitioned asset has no key.
         hooks = _asset_run_hooks(kedro_runs, kedro_graphs, run_config_dict, run_id, run_tags)
@@ -1144,17 +1203,7 @@ def materialize(
     if not kedro_graphs:
         return job.execute_in_process(run_id=run_id, tags=tags, **execute_kwargs)
 
-    with hooks.around_run():
-        result = job.execute_in_process(
-            run_id=run_id, tags={**(tags or {}), PIPELINE_HOOKS_TAG: "true"}, **execute_kwargs
-        )
-        if not result.success:
-            step_failure = next((event for event in result.all_events if event.is_step_failure), None)
-            if step_failure is not None:
-                hooks.record_failure(_step_failure_to_exception(step_failure))
-            else:
-                hooks.record_failure(RuntimeError(f"The Dagster run {result.run_id} failed."))
-    return result
+    return hooks.execute_in_process(job, run_id, tags, execute_kwargs)
 
 
 def check_pipeline_hooks_ran(context: dg.OpExecutionContext) -> None:

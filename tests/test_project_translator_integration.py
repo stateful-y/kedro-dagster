@@ -162,7 +162,7 @@ class TestProjectTranslatorMlflow:
         monkeypatch.setattr(PipelineTranslator, "to_dagster", lambda self: {})
         monkeypatch.setattr(
             KedroProjectTranslator,
-            "plan_partitions",
+            "create_partition_plan",
             lambda self, *args, **kwargs: SimpleNamespace(tracking_sets=(), range_maxima={}),
         )
 
@@ -261,7 +261,7 @@ class TestProjectTranslatorMlflow:
         monkeypatch.setattr(PipelineTranslator, "to_dagster", lambda self: {})
         monkeypatch.setattr(
             KedroProjectTranslator,
-            "plan_partitions",
+            "create_partition_plan",
             lambda self, *args, **kwargs: SimpleNamespace(tracking_sets=(), range_maxima={}),
         )
 

@@ -91,7 +91,6 @@ class BackfillRunner:
         job_name: str | None = None,
         asset_keys: Sequence[dg.AssetKey | str] | None = None,
         tags: dict[str, str] | None = None,
-        attribute: str = "defs",
         max_iterations: int = 50,
     ) -> list[dg.DagsterRun]:
         """Backfill a job or a selection of assets for the given keys.
@@ -99,7 +98,7 @@ class BackfillRunner:
         Parameters
         ----------
         defs_file : Path
-            Python file that defines a `dagster.Definitions` object.
+            Python file that defines a `dagster.Definitions` object named `defs`.
         partition_keys : Sequence[str]
             Keys to backfill.
         job_name : str or None
@@ -109,8 +108,6 @@ class BackfillRunner:
             Assets to backfill.
         tags : dict[str, str] or None
             Tags of the backfill, which Dagster copies to its runs.
-        attribute : str
-            Name of the `Definitions` object in `defs_file`.
         max_iterations : int
             Daemon iterations after which the backfill counts as stuck.
 
@@ -133,7 +130,7 @@ class BackfillRunner:
         else:
             params["assetSelection"] = [{"path": dg.AssetKey.from_coercible(key).path} for key in asset_keys]
 
-        with self._workspace(defs_file, attribute) as workspace_process_context:
+        with self._workspace(defs_file) as workspace_process_context:
             result = execute_dagster_graphql(
                 workspace_process_context.create_request_context(),
                 LAUNCH_BACKFILL,
@@ -156,12 +153,12 @@ class BackfillRunner:
         return sorted(runs, key=lambda run: self.instance.get_run_record_by_id(run.run_id).create_timestamp)
 
     @contextmanager
-    def _workspace(self, defs_file: Path, attribute: str) -> Iterator:
+    def _workspace(self, defs_file: Path) -> Iterator:
         origin = InProcessCodeLocationOrigin(
             loadable_target_origin=LoadableTargetOrigin(
                 executable_path=sys.executable,
                 python_file=str(defs_file),
-                attribute=attribute,
+                attribute="defs",
                 working_directory=str(defs_file.parent),
             ),
             location_name=LOCATION_NAME,

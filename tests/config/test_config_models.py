@@ -632,10 +632,18 @@ class TestPartitionParams:
         config = KedroDagsterConfig(partition_params={"key": "run_date"})
         assert config.partition_params.names == ("run_date", "partition_start", "partition_end")
 
-    def test_two_equal_names_are_rejected(self):
+    @pytest.mark.parametrize(
+        ("partition_params", "message"),
+        [
+            ({"key": "partition_start"}, "partition_params.key and partition_params.start are both 'partition_start'"),
+            ({"key": "partition_end"}, "partition_params.key and partition_params.end are both 'partition_end'"),
+            ({"start": "partition_end"}, "partition_params.start and partition_params.end are both 'partition_end'"),
+        ],
+    )
+    def test_two_equal_names_are_rejected(self, partition_params, message):
         with pytest.raises(ValidationError) as excinfo:
-            KedroDagsterConfig(partition_params={"key": "partition_start"})
-        assert "partition_params.key and partition_params.start are both 'partition_start'" in str(excinfo.value)
+            KedroDagsterConfig(partition_params=partition_params)
+        assert message in str(excinfo.value)
 
     def test_misspelled_field_is_rejected(self):
         with pytest.raises(ValidationError) as excinfo:
@@ -653,7 +661,7 @@ class TestRangeRuns:
 
     def test_no_block(self):
         assert KedroDagsterConfig().range_runs is None
-        assert RangeRunsOptions() == RangeRunsOptions(max_keys_per_run=None, nodes={})
+        assert RangeRunsOptions() == RangeRunsOptions(max_keys_per_run=31, nodes={})
 
     def test_project_default_and_node_value(self):
         config = KedroDagsterConfig(

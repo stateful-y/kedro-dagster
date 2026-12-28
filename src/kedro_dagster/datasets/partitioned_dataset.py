@@ -334,7 +334,7 @@ class DagsterPartitionedDataset(PartitionedDataset):
 
         Raises
         ------
-        NotImplementedError
+        ValueError
             If partition mapping type is not supported.
         """
         if not (isinstance(mapping_type, type) and issubclass(mapping_type, SUPPORTED_MAPPINGS)):
@@ -470,25 +470,24 @@ class DagsterPartitionedDataset(PartitionedDataset):
         return self._dataset_type(**kwargs)
 
     def save(self, data: dict[str, Any]) -> None:
-        """Save partitioned data.
+        """Save every partition it is given, as Kedro's `PartitionedDataset` does.
+
+        The keys are not checked against the partition definition, so that `kedro run`
+        can write the key of a period that has not ended. In a Dagster run with no key,
+        the IO manager checks the keys before it calls this method.
 
         Parameters
         ----------
         data : dict[str, Any]
             Map of partition key to data.
+
+        Raises
+        ------
+        TypeError
+            If `data` is not a dictionary.
         """
         if not isinstance(data, dict):
             raise TypeError(f"Expected data to be a dict mapping partition keys to data, but got: {type(data)}")
-
-        partitions_def = self._get_partitions_definition()
-        if not isinstance(partitions_def, dg.DynamicPartitionsDefinition):
-            invalid_keys = [key for key in data if not partitions_def.has_partition_key(key)]
-            if invalid_keys:
-                raise ValueError(
-                    f"Partition keys {invalid_keys} are not valid keys of the partition definition "
-                    f"'{type(partitions_def).__name__}'."
-                )
-
         super().save(data)
 
     def _describe(self) -> dict[str, Any]:

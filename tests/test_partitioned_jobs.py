@@ -64,7 +64,9 @@ def test_scenario_folder_loads(folder, project_scenario_factory):
         assert str(excinfo.value).startswith(expected_error.read_text(encoding="utf-8").strip())
     else:
         location = _load(options)
-        assert location.named_jobs
+        declared = yaml.safe_load((folder / "dagster.yml").read_text(encoding="utf-8"))["jobs"]
+        # Every job that the folder declares is built.
+        assert set(location.named_jobs) == set(declared)
 
 
 def test_scenario_folder_runs_with_mlflow(project_scenario_factory, mlflow_tracking, defs_writer, instance):
@@ -735,6 +737,22 @@ class TestKeyedRuns:
         assert ("before_dataset_loaded", "raw_sales", "clean") in run.recorder.dataset_calls
         assert ("before_dataset_saved", "clean_sales", "clean") in run.recorder.dataset_calls
 
+    def test_node_that_returns_two_keys_fails(self, scenario):
+        """Task 5.7: a keyed run whose node returns two keys fails, writes no file and records no materialization."""
+        options = _scenario_options("per_key_node")
+        options.pipeline_registry_py = TWO_KEYS_REGISTRY
+        run = scenario("per_key_node", options=options)
+        run.write_partitions("data/01_raw/sales", ["2024-01-01"])
+        run.run("clean_sales", "2024-01-01", raise_on_error=False)
+
+        assert not run.result.success
+        failure = next(event for event in run.result.all_events if event.is_step_failure)
+        message = failure.step_failure_data.error.to_string()
+        for text in ("'clean'", "'clean_sales'", "'2024-01-01'", "'2024-01-02'"):
+            assert text in message
+        assert _files(run.path, "data/02_intermediate/sales") == []
+        assert run.materializations == []
+
     @ALL_KINDS
     def test_chain_of_per_key_nodes(self, scenario, kind):
         run = scenario("chain_of_per_key_nodes", kind)
@@ -957,36 +975,9 @@ def register_pipelines():
 """
 
 
-def test_keyed_node_that_returns_two_keys_fails(project_scenario_factory, defs_writer, instance):
-    """Task 5.7: a keyed run whose node returns two keys fails, writes no file and records no materialization."""
-    options = _scenario_options("per_key_node")
-    options.pipeline_registry_py = TWO_KEYS_REGISTRY
-    path = project_scenario_factory(options, project_name="keyed-node-two-keys").project_path
-    _write_partitions(path, "data/01_raw/sales", ["2024-01-01"])
-    project = defs_writer(path)
-
-    result = execute_job(project, "clean_sales", instance, tags={"dagster/partition": "2024-01-01"})
-
-    assert not result.success
-    failure = next(event for event in result.all_events if event.is_step_failure)
-    message = failure.step_failure_data.error.to_string()
-    for text in ("'clean'", "'clean_sales'", "'2024-01-01'", "'2024-01-02'"):
-        assert text in message
-    assert _files(path, "data/02_intermediate/sales") == []
-    assert result.get_asset_materialization_events() == []
-
-
 @pytest.mark.parametrize(
     ("folder", "registry", "written", "key", "folder_of_output", "texts"),
     [
-        (
-            "per_key_node",
-            TWO_KEYS_REGISTRY,
-            ("data/01_raw/sales", ["2024-01-01"]),
-            "2024-01-01",
-            "data/02_intermediate/sales",
-            ("'clean'", "'clean_sales'", "'2024-01-01'", "'2024-01-02'"),
-        ),
         (
             "weekly_reads_daily",
             None,
@@ -996,12 +987,12 @@ def test_keyed_node_that_returns_two_keys_fails(project_scenario_factory, defs_w
             ("'clean_sales'", "2 of them are missing", "'2024-01-12'", "'2024-01-13'"),
         ),
     ],
-    ids=["node-returns-two-keys", "incomplete-week"],
+    ids=["incomplete-week"],
 )
 def test_failing_keyed_asset_run_writes_nothing(
     project_scenario_factory, defs_writer, instance, folder, registry, written, key, folder_of_output, texts
 ):
-    """Task 9.6: the scenarios of tasks 5.7 and 4.5 fail in an asset run as in a job run."""
+    """Task 9.6: the scenario of task 4.5 fails in an asset run as in a job run."""
     options = _scenario_options(folder)
     if registry is not None:
         options.pipeline_registry_py = registry
@@ -1623,6 +1614,18 @@ class TestSchedulesByDefinition:
         assert schedule.cron_schedule == "0 0 * * *"
         assert schedule.description == "daily"
 
+    @pytest.mark.parametrize(
+        ("partitions_def", "schedule"),
+        [
+            pytest.param(None, {"cron_schedule": "0 1 * * *"}, id="unpartitioned"),
+            pytest.param(DAILY_DEF, {}, id="daily"),
+            pytest.param(STATIC, {"cron_schedule": "0 1 * * *"}, id="static"),
+        ],
+    )
+    def test_metadata_is_kept(self, partitions_def, schedule):
+        built = _create_schedules(partitions_def, {**schedule, "metadata": {"owner": "data-platform"}})["sales"]
+        assert built.metadata == {"owner": dg.MetadataValue.text("data-platform")}
+
     def test_monthly_job_with_day_of_month(self):
         assert _create_schedules(MONTHLY, {"day_of_month": 3})["sales"].cron_schedule == "0 0 3 * *"
 
@@ -1770,6 +1773,12 @@ REFUSED_JOB_RANGES = {
     "unpartitioned-job": ("summarize_sales", "2024-01-01", "2024-01-03", ["'summarize'", "no partition key"]),
     "start-after-end": ("load_sales", "2024-01-05", "2024-01-01", ["start comes after the end"]),
     "key-outside-the-definition": ("load_sales", "2023-12-30", "2024-01-02", ["'2023-12-30' is not a key"]),
+    "two-keys-outside-the-definition": (
+        "load_sales",
+        "2023-12-30",
+        "2023-12-31",
+        ["'2023-12-30' and '2023-12-31' are not keys"],
+    ),
 }
 
 REFUSED_ASSET_RANGES = {
@@ -1777,6 +1786,8 @@ REFUSED_ASSET_RANGES = {
     "range-above-maximum": ("measure_set", "2024-01-01", "2024-01-12", ["12 keys", "'score'", "at most 10"]),
     "unpartitioned-asset": ("summarize_set", "2024-01-01", "2024-01-03", ["'summarize'", "no partition key"]),
     "start-after-end": ("load_sales_set", "2024-01-05", "2024-01-01", ["start comes after the end"]),
+    "static-definition": ("clean_regions_set", "eu", "us", ["static 'eu', 'us'", "'clean_regions'", "time-window"]),
+    "key-outside-the-definition": ("load_sales_set", "2023-12-30", "2024-01-02", ["'2023-12-30' is not a key"]),
 }
 
 
@@ -1850,6 +1861,19 @@ class TestRefusedRangeRuns:
             assert text in str(error.value)
         assert instance.get_runs() == []
         assert hook_records(range_project.project) == []
+
+
+def test_run_with_only_the_range_start_tag_has_no_key(range_project, instance):
+    """A run needs both range tags to be a range run: with one of them, it is a run with no key."""
+    with pytest.raises(ValueError, match="this run has no partition key"):
+        execute_in_process(
+            range_project.definitions.get_job("base__load_sales"),
+            range_project.kedro_runs,
+            instance=instance,
+            tags={RANGE_START_TAG: "2024-03-03"},
+        )
+    assert instance.get_runs() == []
+    assert hook_records(range_project.project) == []
 
 
 class TestRangeRunOfSelectedNodes:
@@ -1998,6 +2022,16 @@ class TestRangeRuns:
         # Ten events for the partitioned output, the run-scoped output and the marker (task 4.7).
         for asset in ("base/clean_sales", "base/load_report", "base/sales_loaded"):
             assert sorted(partition for name, partition in run.materializations if name == asset) == TEN_DAYS
+
+    def test_range_of_one_day(self, range_project, instance):
+        _write_partitions(range_project.options.project_path, "data/01_raw/sales", ["2024-03-03"])
+
+        result = execute_job(
+            range_project.project, "load_sales", instance, tags=_range_tags("2024-03-03", "2024-03-03")
+        )
+
+        assert result.success
+        assert _files(range_project.options.project_path, "data/02_intermediate/sales") == ["2024-03-03.csv"]
 
     def test_asset_range_with_a_missing_day_writes_nothing(self, make_range_project, instance):
         built = make_range_project("range-missing-day")

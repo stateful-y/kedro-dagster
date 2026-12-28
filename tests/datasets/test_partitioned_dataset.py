@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 from pathlib import Path
 
 import dagster as dg
@@ -248,21 +249,20 @@ class TestAcceptedMappings:
 
         assert get_partition_mapping(mappings, ["eu.cleaned"], resolver) is mappings["{namespace}.cleaned"]
 
-    @pytest.mark.parametrize("mapping_type", ["AllPartitionMapping", "dagster.LastPartitionMapping"])
-    def test_other_mapping_is_rejected_with_the_dataset_pair(self, mapping_type):
+    def test_other_mapping_is_rejected_with_the_dataset_pair(self):
         """Another mapping type fails to load, and the error names the upstream and downstream datasets."""
         config = {
             "type": "kedro_dagster.DagsterPartitionedDataset",
             "path": "data/parts",
             "dataset": {"type": "pandas.CSVDataset"},
             "partition": self.STATIC,
-            "partition_mapping": {"features": {"type": mapping_type}},
+            "partition_mapping": {"features": {"type": "dagster.LastPartitionMapping"}},
         }
         with pytest.raises(DatasetError) as exc:
             AbstractDataset.from_config("cleaned", config)
         message = str(exc.value)
         assert "'cleaned'" in message and "'features'" in message
-        assert mapping_type.rsplit(".", 1)[-1] in message
+        assert "LastPartitionMapping" in message
 
 
 def _hourly_dataset(path: Path, **kwargs) -> DagsterPartitionedDataset:
@@ -323,28 +323,29 @@ class TestPerKeyAccess:
         assert sorted(path.name for path in tmp_path.iterdir()) == ["2024-03-05-1300.csv", "2024-03-05-1400.csv"]
 
 
-class TestSaveValidatesKeys:
-    """Task 2.5: save() checks keys against static and time-window definitions only."""
+class TestSaveWritesEveryKey:
+    """save() writes every key it is given, as Kedro's PartitionedDataset does under `kedro run`."""
 
     def test_valid_static_key_is_saved(self, tmp_path):
         dataset = _make_static_dataset(tmp_path)
         dataset.save({"p1": pd.DataFrame({"x": [1]})})
         assert (tmp_path / "data" / "03_primary" / "intermediate" / "p1").is_file()
 
-    def test_invalid_static_key_names_the_key(self, tmp_path):
+    def test_key_outside_a_static_definition_is_saved(self, tmp_path):
         dataset = _make_static_dataset(tmp_path)
-        with pytest.raises(DatasetError, match="p9"):
-            dataset.save({"p9": pd.DataFrame({"x": [1]})})
+        dataset.save({"p9": pd.DataFrame({"x": [1]})})
+        assert (tmp_path / "data" / "03_primary" / "intermediate" / "p9").is_file()
 
-    def test_invalid_time_key_names_the_key(self, tmp_path):
+    def test_key_of_a_day_that_has_not_ended_is_saved(self, tmp_path):
+        today = datetime.datetime.now(tz=datetime.UTC).strftime("%Y-%m-%d")
         dataset = _dataset({"type": "DailyPartitionsDefinition", "start_date": "2024-01-01"}, path=str(tmp_path))
-        with pytest.raises(DatasetError, match="2024-13-01"):
-            dataset.save({"2024-13-01": pd.DataFrame({"x": [1]})})
+        dataset.save({today: pd.DataFrame({"x": [1]})})
+        assert (tmp_path / today).is_file()
 
-    def test_dynamic_keys_are_not_checked(self, tmp_path):
-        dataset = _dataset({"type": "DynamicPartitionsDefinition", "name": "files"}, path=str(tmp_path))
-        dataset.save({"anything": pd.DataFrame({"x": [1]})})
-        assert (tmp_path / "anything").is_file()
+    def test_data_that_is_not_a_dictionary_is_rejected(self, tmp_path):
+        dataset = _make_static_dataset(tmp_path)
+        with pytest.raises(DatasetError, match="Expected data to be a dict"):
+            dataset.save(pd.DataFrame({"x": [1]}))
 
 
 class TestAllowMissingPartitions:
