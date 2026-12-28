@@ -1,0 +1,34 @@
+sales:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/01_raw/sales/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.DailyPartitionsDefinition
+    start_date: "2024-01-01"
+
+prices:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/01_raw/prices/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.DailyPartitionsDefinition
+    start_date: "2024-01-01"
+  partition_mapping:
+    revenue:
+      type: dagster.TimeWindowPartitionMapping
+      start_offset: -1
+      end_offset: -1
+
+revenue:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/03_primary/revenue/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.DailyPartitionsDefinition
+    start_date: "2024-01-01"

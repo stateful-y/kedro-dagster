@@ -1,0 +1,4 @@
+jobs:
+  split_archive:
+    pipeline:
+      pipeline_name: __default__

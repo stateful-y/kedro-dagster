@@ -1,0 +1,9 @@
+jobs:
+  clean_sales:
+    pipeline:
+      pipeline_name: __default__
+    schedule:
+      # Monday at 06:00 in the time zone of the weekly definition, for the week
+      # that just ended.
+      day_of_week: 1
+      hour_of_day: 6

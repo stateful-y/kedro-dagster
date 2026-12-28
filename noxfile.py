@@ -417,6 +417,8 @@ def link_docs(session: nox.Session) -> None:
 
 KEDRO_SPECS = [
     "kedro>=1.0,<2.0",
+    # Kedro 1.2 renamed the run param `pipeline_name` to `pipeline_names`.
+    "kedro>=1.0,<1.2",
 ]
 
 DAGSTER_SPECS = [

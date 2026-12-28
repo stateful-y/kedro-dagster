@@ -1,5 +1,5 @@
 ---
-description: "Complete field tables for `dagster.yml`: jobs, executors, schedules, and loggers."
+description: "Complete field tables for `dagster.yml`: jobs, executors, schedules, loggers, partition parameters, range runs, and memory storage."
 ---
 
 # Configuration Reference
@@ -8,7 +8,7 @@ Kedro-Dagster expects a standard [Kedro project structure](https://docs.kedro.or
 
 ## dagster.yml
 
-Defines jobs, executors, schedules, and loggers for your project.
+Defines jobs, executors, schedules, and loggers for your project, the names of the partition parameters, the maximum number of keys per range run, and where in-memory values are stored between steps.
 
 ```yaml
 schedules:
@@ -151,25 +151,134 @@ executors:
           - "ENV_VAR=value"
 ```
 
- wc -l /home/gigi/Workspace/stateful-y/kedro-dagster/docs/pages/reference/configuration.md! note
+!!! note
     The `docker_executor` requires the `dagster-docker` package.
 
 ### Schedules
 
-Cron-based schedules for jobs. See the [Dagster scheduling documentation](https://docs.dagster.io/concepts/partitions-schedules-sensors/schedules) and [`ScheduleOptions`](../api/generated/kedro_dagster.config.ScheduleOptions.md).
+Schedules for jobs, declared under `schedules:` and referenced by name, or inline under a job's `schedule:` key. See the [Dagster scheduling documentation](https://docs.dagster.io/concepts/partitions-schedules-sensors/schedules) and [`ScheduleOptions`](../api/generated/kedro_dagster.config.ScheduleOptions.md).
+
+The fields a schedule takes depend on the partition definition of its job. Loading fails, with a message that names the job and the field, when a schedule sets a field that its job does not take or lacks one that it needs:
+
+| Job | Schedule | `cron_schedule` | `execution_timezone` | Offset fields |
+| --- | --- | --- | --- | --- |
+| No partition definition | One run at each tick of the cron expression | Required | Allowed | Rejected |
+| Time-window definition | One run per period, for the period that just ended | Rejected | Rejected: the time zone of the definition applies | Allowed when the period allows them |
+| Static definition | One run per key at each tick of the cron expression | Required | Allowed | Rejected |
+| Dynamic definition | None: loading fails | Not applicable | Not applicable | Not applicable |
+
+The offset fields set when the run of each period starts:
+
+| Field | Values | Periods |
+| --- | --- | --- |
+| `minute_of_hour` | 0 to 59 | Hourly, daily, weekly, monthly |
+| `hour_of_day` | 0 to 23 | Daily, weekly, monthly |
+| `day_of_week` | 0 (Sunday) to 6 (Saturday) | Weekly |
+| `day_of_month` | 1 to 31 | Monthly |
+
+A time-window definition with a custom cron expression, such as one period every six hours, takes no offset field. A schedule rejects unknown fields, so a misspelled field such as `hour_of_dy` fails to load. A named schedule that several jobs share must fit the definition of each of them.
 
 ### Loggers
 
 Custom loggers for Dagster runs. See the [logging guide](../how-to/configure-logging.md) for configuration details and [`LoggerCreator`](../api/generated/kedro_dagster.dagster.LoggerCreator.md).
 
+### Partition parameters
+
+The top-level `partition_params` block names the three Kedro parameters that receive the partition key of a run and the bounds of its time window. There is one set of names for the whole project: job runs and asset runs use the same names, and so does the grouping that decides which nodes run per key.
+
+```yaml
+partition_params:
+  key: run_date              # default: partition_key
+  start: window_start        # default: partition_start
+  end: window_end            # default: partition_end
+```
+
+| Field | Default | Value in a run with a key |
+| --- | --- | --- |
+| `key` | `partition_key` | The partition key of the run |
+| `start` | `partition_start` | The start of the key's time window, in ISO 8601 format. Time-window definitions only. |
+| `end` | `partition_end` | The end of the key's time window, in ISO 8601 format. Time-window definitions only. |
+
+A name can be a nested parameter, such as `dates.run_date`. The three names must differ, and an unknown field is rejected. A job entry takes no `partition_params` field.
+
+A Kedro environment can override the block in `conf/<env>/dagster.yml`. The environment's block replaces the base block whole, so a field it does not set takes its default, not the value of the base block.
+
+See [Pass the partition key to a node](../how-to/use-partitions.md#pass-the-partition-key-to-a-node) for what the nodes receive, and [`PartitionParamsOptions`](../api/generated/kedro_dagster.config.PartitionParamsOptions.md).
+
+### Range runs
+
+The top-level `range_runs` block sets the maximum number of keys of a range run for the nodes that carry the Kedro node tag `kedro_dagster.range`. See [Process a range of keys in one run](../how-to/use-partitions.md#process-a-range-of-keys-in-one-run).
+
+```yaml
+range_runs:
+  max_keys_per_run: 31       # default: 31
+  nodes:
+    eu.load_sales:
+      max_keys_per_run: 90   # default: the project default
+```
+
+| Field | Default | Value |
+| --- | --- | --- |
+| `max_keys_per_run` | 31 | The maximum of every node that carries the tag, unless `nodes` sets one. A positive integer. |
+| `nodes` | No entries: every tagged node takes `max_keys_per_run` | The maximum of single nodes, by Kedro node name, with the namespace. Each entry takes one field, `max_keys_per_run`, a positive integer. |
+
+A node's maximum is its value under `nodes`, else `max_keys_per_run`, else 31. An asset whose nodes all carry the tag is backfilled in runs of up to the smallest maximum of its nodes, and a range run of a job is accepted when the range holds at most the smallest maximum of the job's nodes.
+
+Loading fails when a value is not a positive integer, when the block or an entry under `nodes` holds an unknown field, such as `max_key_per_run`, or when `nodes` names a node that no registered pipeline holds or that does not carry the tag. A node of a registered pipeline that is not translated can be named.
+
+A Kedro environment can override the block in `conf/<env>/dagster.yml`. The environment's block replaces the base block whole: an environment block that sets only `max_keys_per_run` drops the entries of `nodes`.
+
+See [`RangeRunsOptions`](../api/generated/kedro_dagster.config.RangeRunsOptions.md).
+
+### Memory storage
+
+The top-level `memory_storage` block sets where `kedro_memory_io_manager` stores the value of a `MemoryDataset`, or of a dataset absent from the catalog, between the step that writes it and the steps that read it. See [In-memory values](../explanation/data-flow.md#in-memory-values) for how these values are stored.
+
+```yaml
+memory_storage:
+  base_path: s3://my-bucket/kedro-dagster/memory  # default: the storage folder of the Dagster instance
+  credentials: memory_store                       # default: none
+```
+
+| Field | Default | Value |
+| --- | --- | --- |
+| `base_path` | The storage folder of the Dagster instance | A local folder or an fsspec URL (`s3://`, `gs://`, `abfs://`). Values are stored under `<base_path>/<run id>/<step key>/`. A relative folder is relative to the working directory of each process, as for the paths of the catalog. |
+| `credentials` | None: fsspec reads credentials from the environment of the process | The name of an entry of `credentials.yml`, passed to fsspec as storage options. Needs `base_path`. |
+
+An executor whose steps run on other hosts or containers needs a `base_path` that every step can reach: `docker_executor`, `k8s_job_executor`, `celery_executor`, `celery_docker_executor`, `celery_k8s_job_executor`, and `dask_executor` when it connects to a remote scheduler. With the default, each step writes to the storage folder of its own host or container, and a step that reads a value fails with a message that names the dataset, the path it looked up and `memory_storage.base_path`.
+
+`credentials` names an entry of `credentials.yml`, because `dagster.yml` does not resolve environment variables. Kedro-Dagster loads the entry when the project loads and gives it to the IO manager outside its Dagster configuration, so the Dagster UI does not show it. Loading fails when no entry has that name. The entry can hold keys and connection options, read with `${oc.env:...}`:
+
+```yaml
+# conf/base/credentials.yml
+memory_store:
+  key: "${oc.env:MEMORY_STORE_KEY}"
+  secret: "${oc.env:MEMORY_STORE_SECRET}"
+  client_kwargs:
+    endpoint_url: "https://minio.example.com"
+```
+
+A container executor must forward these variables with `env_vars`. See [How to Pass Database Credentials](../how-to/pass-credentials.md).
+
+The block rejects unknown fields, so a misspelled field such as `base_pth` fails to load. A Kedro environment can override the block in `conf/<env>/dagster.yml`. The environment's block replaces the base block whole: an environment block that sets only `base_path` uses no `credentials`.
+
+See [`MemoryStorageOptions`](../api/generated/kedro_dagster.config.MemoryStorageOptions.md).
+
 ## definitions.py
 
 Auto-generated by the plugin. Serves as the main entry point for Dagster to discover all translated Kedro objects. Contains the Dagster [`Definitions`](https://docs.dagster.io/api/dagster/definitions#dagster.Definitions) object registering all jobs, assets, resources, schedules, and sensors.
 
-In most cases, you should not manually edit `definitions.py`; instead, update your Kedro project or `dagster.yml`.
+The generated file sets the executor and the resources, and leaves out the `io_manager` entry:
+
+- `executor`: the default executor, wrapped with `with_kedro_hooks(executor, dagster_code_location.kedro_runs)`. Jobs that have no `executor` in `dagster.yml` use it, and the wrapper fires the Kedro pipeline hooks. Without the wrapper, the node ops of those jobs fail.
+- `resources`: `dagster_code_location.named_resources`, which holds the IO managers of the catalog and `kedro_memory_io_manager`. A `definitions.py` that builds its own resource dictionary must keep these entries.
+- No `io_manager` entry. In-memory values go through `kedro_memory_io_manager`, so an `io_manager` resource does not change where they are stored. Set [`memory_storage`](#memory-storage) instead.
+
+In most cases, you should not manually edit `definitions.py`; instead, update your Kedro project or `dagster.yml`. To update a `definitions.py` generated by an earlier release, see [How to Upgrade from 0.8](../how-to/upgrade-from-0-8.md).
 
 ## See also
 
 - [CLI Reference](cli.md): command-line interface for the plugin
 - [Getting Started](../tutorials/getting-started.md): see the configuration in action
 - [How to Configure Custom Executors](../how-to/configure-executors.md): detailed executor YAML examples
+- [Data Flow](../explanation/data-flow.md): how values pass between steps

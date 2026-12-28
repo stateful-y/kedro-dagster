@@ -117,6 +117,19 @@ class TestCliInit:
         else:
             assert not dg_toml.exists()
 
+    def test_created_project_loads(self, monkeypatch, kedro_project_no_dagster_config_base):
+        """A project with the files written by 'init' translates into a code location with the default job."""
+        from kedro_dagster.translator import KedroProjectTranslator
+
+        options = kedro_project_no_dagster_config_base
+        bootstrap_project(options.project_path)
+        monkeypatch.chdir(options.project_path)
+        assert CliRunner().invoke(cli_init).exit_code == 0
+
+        location = KedroProjectTranslator(project_path=options.project_path, env=options.env).to_dagster()
+
+        assert "default" in location.named_jobs
+
     def test_existing_config_shows_warning(self, monkeypatch, kedro_project_no_dagster_config_base):
         """A second 'init' without --force warns about existing config files."""
         project_path = kedro_project_no_dagster_config_base.project_path
@@ -673,6 +686,7 @@ class TestPatternCommands:
                     "schedule": {"cron_schedule": "0 0 * * *"},
                 },
                 "adhoc": {"pipeline": {"pipeline_name": "adhoc"}},  # no schedule, no namespaces
+                "daily_sales": {"pipeline": {"pipeline_name": "sales"}, "schedule": {"hour_of_day": 2}},
             }
         })
 
@@ -694,6 +708,7 @@ class TestPatternCommands:
         assert "nightly" in result.output  # literal job included
         assert "schedule=0 0 * * *" in result.output  # inline ScheduleOptions
         assert "adhoc" in result.output  # literal job with no schedule / no namespaces
+        assert "daily_sales  (pipeline=sales; schedule=hour_of_day=2)" in result.output  # offset with no cron
 
     def test_list_patterns_lists_factory_keys_only(self, monkeypatch):
         """list-patterns prints factory keys and omits literal jobs."""

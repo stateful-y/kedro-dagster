@@ -1,0 +1,4 @@
+jobs:
+  fetch_sales:
+    pipeline:
+      pipeline_name: __default__

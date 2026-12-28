@@ -9,7 +9,7 @@ from dagster._core.errors import DagsterInvalidInvocationError
 from kedro.io import DataCatalog
 from pydantic import BaseModel, ValidationError
 
-from kedro_dagster.datasets import DagsterNothingDataset
+from kedro_dagster.datasets import DagsterNothingDataset, DagsterPartitionedDataset
 from kedro_dagster.utils import (
     SUPPORTS_HIERARCHICAL_GROUPS,
     _create_pydantic_model_from_dict,
@@ -19,7 +19,6 @@ from kedro_dagster.utils import (
     _normalize_group_override,
     format_dataset_name,
     format_node_name,
-    format_partition_key,
     get_asset_key_from_dataset_name,
     get_dataset_from_catalog,
     get_filter_params_dict,
@@ -102,20 +101,6 @@ class TestFormatNodeName:
         formatted = format_node_name(name)
 
         assert formatted.startswith("unnamed_node_")
-
-
-class TestFormatPartitionKey:
-    """Tests for format_partition_key."""
-
-    def test_normalizes_partition_key_strings(self):
-        """Normalize partition key strings by replacing separators with underscores."""
-        assert format_partition_key("2024-01-01") == "2024_01_01"
-        assert format_partition_key("a b/c") == "a_b_c"
-
-    def test_raises_for_unfformatable_key(self):
-        """Raise ValueError when key cannot be formatted into a valid Dagster key."""
-        with pytest.raises(ValueError, match="cannot be formatted into a valid Dagster key"):
-            format_partition_key("__")
 
 
 class TestFormatDatasetName:
@@ -345,30 +330,42 @@ class TestGetFilterParamsDict:
 class TestGetPartitionMapping:
     """Tests for get_partition_mapping."""
 
-    def test_resolves_by_exact_key_or_pattern(self, monkeypatch, caplog):
-        """Resolve partition mapping by exact key or pattern; warn and return None when missing."""
+    class _Resolver:
+        def match_pattern(self, name):
+            return "{namespace}.cleaned" if name.endswith(".cleaned") else None
 
-        class DummyResolver:
-            def match_pattern(self, name):
-                return "pattern" if name.startswith("foo") else None
+    def test_resolves_by_name_dagster_name_or_pattern(self):
+        """Resolve a mapping by the name as written, its Dagster form, or its catalog pattern."""
+        identity = IdentityPartitionMapping()
+        resolver = self._Resolver()
+        assert get_partition_mapping({"eu.features": identity}, ["eu.features"], resolver) is identity
+        assert get_partition_mapping({"eu__features": identity}, ["eu.features"], resolver) is identity
+        assert get_partition_mapping({"{namespace}.cleaned": identity}, ["eu.cleaned"], resolver) is identity
 
-        mappings = {"down_asset": IdentityPartitionMapping()}
+    def test_first_downstream_dataset_with_a_mapping_wins(self):
+        """A pattern match without a mapping does not stop the lookup."""
+        identity = IdentityPartitionMapping()
+        assert get_partition_mapping({"report": identity}, ["eu.cleaned", "report"], self._Resolver()) is identity
 
-        mapping = get_partition_mapping(mappings, "up", ["down_asset"], DummyResolver())
+    def test_no_mapping_declared(self):
+        """An upstream dataset that declares no mapping gives no mapping, where it raised AttributeError."""
+        dataset = DagsterPartitionedDataset(
+            path="data/raw",
+            dataset={"type": "pandas.CSVDataset"},
+            partition={"type": "StaticPartitionsDefinition", "partition_keys": ["eu"]},
+        )
+        assert dataset._get_partition_mappings() is None
+        assert get_partition_mapping(dataset._get_partition_mappings(), ["cleaned"], self._Resolver()) is None
 
-        assert isinstance(mapping, IdentityPartitionMapping)
+    def test_no_mapping_for_these_datasets(self):
+        """Return None when no downstream dataset has a mapping, or when there is none."""
+        mappings = {"other": IdentityPartitionMapping()}
+        assert get_partition_mapping(mappings, ["cleaned"], self._Resolver()) is None
+        assert get_partition_mapping(mappings, [], SimpleNamespace()) is None
 
-        mappings2 = {"pattern": IdentityPartitionMapping()}
-
-        mapping2 = get_partition_mapping(mappings2, "up", ["foo.bar"], DummyResolver())
-
-        assert isinstance(mapping2, IdentityPartitionMapping)
-
-        with caplog.at_level("WARNING"):
-            mapping3 = get_partition_mapping({}, "upstream", ["zzz"], DummyResolver())
-
-            assert mapping3 is None
-            assert "default partition mapping" in caplog.text.lower()
+    def test_resolver_without_a_callable_method(self):
+        resolver = SimpleNamespace(match_dataset_pattern="not_callable", match_pattern=42)
+        assert get_match_pattern_from_catalog_resolver(resolver, "ds") is None
 
 
 class TestGetDatasetFromCatalog:
@@ -649,43 +646,6 @@ class TestGetMatchPatternFromCatalogResolver:
         """Return None when the resolver attributes exist but are not callable."""
         resolver = SimpleNamespace(match_dataset_pattern="not_callable", match_pattern=42)
         assert get_match_pattern_from_catalog_resolver(resolver, "ds") is None
-
-
-class TestGetPartitionMappingBranches:
-    """Additional branch coverage for get_partition_mapping."""
-
-    def test_warns_when_resolved_name_not_in_mappings(self, caplog):
-        """Warn when downstream is found but its resolved name is not in partition_mappings."""
-
-        class ResolverReturnsPattern:
-            def match_pattern(self, name):
-                return "resolved_name"
-
-        with caplog.at_level("WARNING"):
-            result = get_partition_mapping({}, "upstream", ["some_ds"], ResolverReturnsPattern())
-
-        assert result is None
-        assert "not found in the partition mappings" in caplog.text
-
-    def test_warns_when_no_downstream_matches(self, caplog):
-        """Warn when none of the downstream datasets match."""
-
-        class ResolverNoMatch:
-            def match_pattern(self, name):
-                return None
-
-        with caplog.at_level("WARNING"):
-            result = get_partition_mapping(
-                {"irrelevant": IdentityPartitionMapping()}, "upstream", ["no_match_ds"], ResolverNoMatch()
-            )
-
-        assert result is None
-        assert "None of the downstream datasets" in caplog.text
-
-    def test_returns_none_for_empty_downstream_list(self):
-        """Return None when downstream_dataset_names is empty."""
-        result = get_partition_mapping({"x": IdentityPartitionMapping()}, "upstream", [], SimpleNamespace())
-        assert result is None
 
 
 class TestPydanticModelNoneValues:

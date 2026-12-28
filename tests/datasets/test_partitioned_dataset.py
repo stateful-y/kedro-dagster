@@ -5,14 +5,20 @@ from __future__ import annotations
 from pathlib import Path
 
 import dagster as dg
+import pandas as pd
 import pytest
+from kedro.io import AbstractDataset
+from kedro.io.catalog_config_resolver import CatalogConfigResolver
 from kedro.io.core import DatasetError
+from tests.scenarios.storage import CountingFilesystem
 
-import kedro_dagster.datasets.partitioned_dataset as _pdmod  # used for monkeypatching os.path.relpath
 from kedro_dagster.datasets.partitioned_dataset import (
     DagsterPartitionedDataset,
     parse_dagster_definition,
 )
+from kedro_dagster.utils import get_partition_mapping
+
+HOURLY_FMT = "%Y-%m-%d-%H%M"
 
 
 def _make_static_dataset(tmp_path: Path, filename_suffix: str = "") -> DagsterPartitionedDataset:
@@ -60,7 +66,7 @@ def test_definition_parsing_invalid_raises_with_message():
 
 class TestDagsterPartitionedDataset:
     def test_validate_partition_type_missing_key(self):
-        """Missing required partition_keys in definition triggers ValueError."""
+        """A partition definition with no `type` key triggers ValueError."""
         dataset = DagsterPartitionedDataset(
             path="in-memory",
             dataset={"type": "pandas.CSVDataset"},
@@ -70,37 +76,11 @@ class TestDagsterPartitionedDataset:
             dataset._validate_partitions_definition({})
 
     def test_get_partitions_definition_and_keys(self, tmp_path: Path):
-        """Instantiate partitions definition and enumerate available keys."""
+        """Instantiate partitions definition and enumerate its keys."""
         dataset = _make_static_dataset(tmp_path)
         partitions_def = dataset._get_partitions_definition()
         assert isinstance(partitions_def, dg.StaticPartitionsDefinition)
         assert set(partitions_def.get_partition_keys()) == {"p1", "p2"}
-
-    def test_list_partitions_and_keys_without_suffix(self, tmp_path: Path):
-        """List partition filepaths and available keys when no filename_suffix is configured."""
-        dataset = _make_static_dataset(tmp_path)
-        partitions = dataset._list_partitions()
-        EXPECTED_PARTS = 2
-        assert len(partitions) == EXPECTED_PARTS and all(
-            str(tmp_path / "data" / "03_primary" / "intermediate") in p for p in partitions
-        )
-        keys = dataset._list_available_partition_keys()
-        assert set(keys) == {"p1", "p2"}
-
-    def test_list_partitions_and_keys_with_suffix(self, tmp_path: Path):
-        """Keys are correctly extracted when filename_suffix is used."""
-        dataset = _make_static_dataset(tmp_path, filename_suffix=".csv")
-        keys = dataset._list_available_partition_keys()
-        assert set(keys) == {"p1", "p2"}
-
-    def test_get_filepath_valid_and_invalid(self, tmp_path: Path):
-        """Resolve filepath for a valid partition key and raise for unknown keys."""
-        dataset = _make_static_dataset(tmp_path)
-        ok = dataset._get_filepath("p1")
-        assert ok.endswith("p1")
-        with pytest.raises(ValueError) as exc:
-            dataset._get_filepath("missing")
-        assert str(exc.value) == "Partition 'missing' not found in partition definition."
 
     def test_partition_mappings_instantiation(self):
         """Instantiate partition mapping objects from configuration."""
@@ -110,9 +90,9 @@ class TestDagsterPartitionedDataset:
             partition={"type": "StaticPartitionsDefinition", "partition_keys": ["a"]},
             partition_mapping={"downstream": {"type": "IdentityPartitionMapping"}},
         )
-        assert dataset._get_mapped_downstream_dataset_names() == ["downstream"]
         mappings = dataset._get_partition_mappings()
         assert isinstance(mappings, dict)
+        assert list(mappings) == ["downstream"]
         assert isinstance(mappings["downstream"], dg.IdentityPartitionMapping)
 
     def test_describe_and_repr_include_partition_info(self, tmp_path: Path):
@@ -124,21 +104,31 @@ class TestDagsterPartitionedDataset:
         representation = repr(dataset)
         assert "partition" in representation and "dataset" in representation
 
-    def test_exists_matches_partition_listing(self, tmp_path: Path):
+    def test_exists_true_when_partitions_are_stored(self, tmp_path: Path):
         """exists() returns True when partition files are present at the path."""
         dataset = _make_static_dataset(tmp_path)
         assert dataset._exists() is True
 
+    def test_exists_false_when_no_partitions(self, tmp_path: Path):
+        """exists() returns False when no partition files are present under the path."""
+        empty_base = tmp_path / "data" / "03_primary" / "empty"
+        empty_base.mkdir(parents=True, exist_ok=True)
+        dataset = DagsterPartitionedDataset(
+            path=str(empty_base),
+            dataset={"type": "pandas.CSVDataset"},
+            partition={"type": "StaticPartitionsDefinition", "partition_keys": ["a", "b"]},
+        )
+        assert dataset._exists() is False
+
     def test_get_partitions_definition_instantiation_error_message(self):
-        """Missing required fields for partitions definition yields a helpful error message."""
-        # StaticPartitionsDefinition missing required 'partition_keys'
-        with pytest.raises(NotImplementedError):
-            # Will fail validation before getting to instantiation
-            DagsterPartitionedDataset(
-                path="memory",
-                dataset={"type": "pandas.CSVDataset"},
-                partition={"type": "DynamicPartitionsDefinition"},  # not supported
-            )
+        """A definition that cannot be instantiated yields an error that names it and its config."""
+        dataset = DagsterPartitionedDataset(
+            path="memory",
+            dataset={"type": "pandas.CSVDataset"},
+            partition={"type": "DailyPartitionsDefinition"},
+        )
+        with pytest.raises(ValueError, match="Failed to instantiate partitions definition 'DailyPartitionsDefinition'"):
+            dataset._get_partitions_definition()
 
     def test_partition_mappings_instantiation_error_message(self):
         """Invalid partition mapping configuration yields a helpful instantiation error."""
@@ -160,224 +150,227 @@ class TestDagsterPartitionedDataset:
         dataset = _make_static_dataset(tmp_path)
         with pytest.raises(DatasetError) as exc:
             dataset.save(["not", "a", "dict"])
-        # Wrapped by Kedro's DatasetError; ensure our inner message is present
         assert "Expected data to be a dict mapping partition keys to data, but got: <class 'list'>" in str(exc.value)
 
-    def test_save_no_matching_keys_error_message(self, tmp_path: Path):
-        """Saving dict with keys not present in defined partitions should raise with message."""
-        dataset = _make_static_dataset(tmp_path)
-        with pytest.raises(DatasetError) as exc:
-            dataset.save({"missing": 1})
-        assert "No matching partitions found to save the provided data." in str(exc.value)
 
-    def test_list_partitions_prefers_suffix_when_both_exist(self, tmp_path: Path):
-        """When both suffixed and unsuffixed files exist, prefer suffixed entries in listings."""
-        dataset = _make_static_dataset(tmp_path, filename_suffix=".csv")
-        base = tmp_path / "data" / "03_primary" / "intermediate"
-        # create unsuffixed candidates too
-        (base / "p1").write_text("dup-one")
-        (base / "p2").write_text("dup-two")
-        parts = dataset._list_partitions()
-        assert str(base / "p1.csv") in parts and str(base / "p1") not in parts
-        assert str(base / "p2.csv") in parts and str(base / "p2") not in parts
+def _dataset(partition: dict, path: str = "data/parts", **kwargs) -> DagsterPartitionedDataset:
+    return DagsterPartitionedDataset(path=path, dataset={"type": "pandas.CSVDataset"}, partition=partition, **kwargs)
 
-    def test_list_partitions_handles_exists_exception(self, tmp_path: Path, monkeypatch):
-        """Fallback to unsuffixed files when filesystem.exists raises for suffixed paths."""
-        dataset = _make_static_dataset(tmp_path, filename_suffix=".csv")
-        base = tmp_path / "data" / "03_primary" / "intermediate"
-        # create unsuffixed candidate too to allow fallback
-        (base / "p1").write_text("dup-one")
 
-        def flaky_exists(path: str) -> bool:
-            if path.endswith(".csv"):
-                raise OSError("boom")
-            return True
+class TestAcceptedDefinitions:
+    """Task 2.1: static, time-window and dynamic definitions are accepted."""
 
-        monkeypatch.setattr(dataset._filesystem, "exists", flaky_exists, raising=True)
-        parts = dataset._list_partitions()
-        assert str(base / "p1") in parts  # falls back to unsuffixed
-
-    def test_list_available_partition_keys_dedup_and_suffix_stripped(self, tmp_path: Path):
-        """Deduplicate keys and strip filename suffix when generating partition keys."""
-        dataset = _make_static_dataset(tmp_path, filename_suffix=".csv")
-        base = tmp_path / "data" / "03_primary" / "intermediate"
-        # duplicate unsuffixed for one key
-        (base / "p1").write_text("dup-one")
-        keys = dataset._list_available_partition_keys()
-        assert set(keys) == {"p1", "p2"}
-
-    def test_exists_false_when_no_partitions(self, tmp_path: Path):
-        """exists() returns False when no partition files are present under the path."""
-        empty_base = tmp_path / "data" / "03_primary" / "empty"
-        empty_base.mkdir(parents=True, exist_ok=True)
-        dataset = DagsterPartitionedDataset(
-            path=str(empty_base),
-            dataset={"type": "pandas.CSVDataset"},
-            partition={"type": "StaticPartitionsDefinition", "partition_keys": ["a", "b"]},
-        )
-        assert dataset._exists() is False
-
-    def test_load_relpath_exception_falls_back_to_basename(self, monkeypatch, tmp_path: Path):
-        """If os.path.relpath raises, load() should fall back to basename and strip suffix."""
-        base = tmp_path / "data" / "03_primary" / "intermediate"
-        base.mkdir(parents=True, exist_ok=True)
-        (base / "p1.csv").write_text("one")
-
-        dataset = DagsterPartitionedDataset(
-            path=str(base),
-            dataset={"type": "pandas.CSVDataset"},
-            partition={"type": "StaticPartitionsDefinition", "partition_keys": ["p1"]},
-            filename_suffix=".csv",
-        )
-
-        # Ensure super().load() returns an absolute path key so the code path
-        # that calls os.path.relpath is taken. We monkeypatch the parent
-        # PartitionedDataset.load to return a mapping with an absolute key.
-        abs_key = str(base / "p1.csv")
-        monkeypatch.setattr(
-            _pdmod.PartitionedDataset,
-            "load",
-            lambda self: {abs_key: (lambda: None)},
-            raising=True,
-        )
-
-        # Force relpath to raise to exercise the except branch in load()
-        monkeypatch.setattr(
-            _pdmod.os.path,
-            "relpath",
-            lambda *a, **k: (_ for _ in ()).throw(OSError("boom")),
-            raising=True,
-        )
-
-        loaded = dataset.load()
-        # Expect the logical key 'p1' after basename fallback and suffix stripping
-        assert "p1" in loaded
-
-    def test_unsupported_partition_definition_time_window_raises(self):
-        """Test that TimeWindowPartitionsDefinition raises NotImplementedError."""
-        with pytest.raises(NotImplementedError) as exc:
-            DagsterPartitionedDataset(
-                path="data/parts",
-                dataset={"type": "pandas.CSVDataset"},
-                partition={
+    @pytest.mark.parametrize(
+        ("partition", "expected_type"),
+        [
+            ({"type": "dagster.DailyPartitionsDefinition", "start_date": "2024-01-01"}, dg.DailyPartitionsDefinition),
+            ({"type": "HourlyPartitionsDefinition", "start_date": "2020-01-01-00:00"}, dg.HourlyPartitionsDefinition),
+            ({"type": "WeeklyPartitionsDefinition", "start_date": "2024-01-07"}, dg.WeeklyPartitionsDefinition),
+            ({"type": "MonthlyPartitionsDefinition", "start_date": "2024-01-01"}, dg.MonthlyPartitionsDefinition),
+            (
+                {
                     "type": "TimeWindowPartitionsDefinition",
                     "start": "2024-01-01",
                     "cron_schedule": "0 0 * * *",
                     "fmt": "%Y-%m-%d",
                 },
-            )
-        assert "TimeWindowPartitionsDefinition" in str(exc.value)
-        assert "StaticPartitionsDefinition" in str(exc.value)
+                dg.TimeWindowPartitionsDefinition,
+            ),
+            ({"type": "StaticPartitionsDefinition", "partition_keys": ["a"]}, dg.StaticPartitionsDefinition),
+        ],
+    )
+    def test_definition_is_accepted(self, partition, expected_type):
+        """The dataset loads and exposes a definition of the declared kind."""
+        assert isinstance(_dataset(partition)._get_partitions_definition(), expected_type)
 
-    def test_unsupported_partition_definition_daily_raises(self):
-        """Test that DailyPartitionsDefinition raises NotImplementedError."""
-        # DailyPartitionsDefinition is a subclass of TimeWindowPartitionsDefinition
-        with pytest.raises(NotImplementedError) as exc:
-            DagsterPartitionedDataset(
-                path="data/parts",
-                dataset={"type": "pandas.CSVDataset"},
-                partition={
-                    "type": "DailyPartitionsDefinition",
-                    "start_date": "2024-01-01",
-                    "fmt": "%Y-%m-%d",
+    def test_dynamic_definition_is_accepted(self):
+        """A dynamic definition loads and keeps its name."""
+        partitions_def = _dataset({
+            "type": "dagster.DynamicPartitionsDefinition",
+            "name": "files",
+        })._get_partitions_definition()
+        assert isinstance(partitions_def, dg.DynamicPartitionsDefinition)
+        assert partitions_def.name == "files"
+
+    def test_multi_dimensional_definition_is_rejected_with_the_dataset_name(self):
+        """A multi-dimensional definition fails to load, and the error names the dataset and the supported kinds."""
+        config = {
+            "type": "kedro_dagster.DagsterPartitionedDataset",
+            "path": "data/parts",
+            "dataset": {"type": "pandas.CSVDataset"},
+            "partition": {
+                "type": "MultiPartitionsDefinition",
+                "partitions_defs": {
+                    "date": {"type": "StaticPartitionsDefinition", "partition_keys": ["2024-01"]},
+                    "color": {"type": "StaticPartitionsDefinition", "partition_keys": ["red"]},
                 },
-            )
-        assert "DailyPartitionsDefinition" in str(exc.value)
-        assert "StaticPartitionsDefinition" in str(exc.value)
-
-    def test_unsupported_partition_definition_hourly_raises(self):
-        """Test that HourlyPartitionsDefinition raises NotImplementedError."""
-        with pytest.raises(NotImplementedError) as exc:
-            DagsterPartitionedDataset(
-                path="data/parts",
-                dataset={"type": "pandas.CSVDataset"},
-                partition={
-                    "type": "HourlyPartitionsDefinition",
-                    "start_date": "2024-01-01",
-                },
-            )
-        assert "HourlyPartitionsDefinition" in str(exc.value)
-        assert "StaticPartitionsDefinition" in str(exc.value)
-
-    def test_unsupported_partition_definition_multi_raises(self):
-        """Test that MultiPartitionsDefinition raises NotImplementedError."""
-        with pytest.raises(NotImplementedError) as exc:
-            DagsterPartitionedDataset(
-                path="data/parts",
-                dataset={"type": "pandas.CSVDataset"},
-                partition={
-                    "type": "MultiPartitionsDefinition",
-                    "partitions_defs": {
-                        "date": {"type": "StaticPartitionsDefinition", "partition_keys": ["2024-01"]},
-                        "color": {"type": "StaticPartitionsDefinition", "partition_keys": ["red"]},
-                    },
-                },
-            )
-        assert "MultiPartitionsDefinition" in str(exc.value)
-        assert "StaticPartitionsDefinition" in str(exc.value)
-
-    def test_unsupported_partition_definition_dynamic_raises(self):
-        """Test that DynamicPartitionsDefinition raises NotImplementedError."""
-        with pytest.raises(NotImplementedError) as exc:
-            DagsterPartitionedDataset(
-                path="data/parts",
-                dataset={"type": "pandas.CSVDataset"},
-                partition={"type": "DynamicPartitionsDefinition", "name": "dyn"},
-            )
-        assert "DynamicPartitionsDefinition" in str(exc.value)
-        assert "StaticPartitionsDefinition" in str(exc.value)
-
-    def test_unsupported_partition_mapping_all_raises(self):
-        """Test that AllPartitionMapping raises NotImplementedError."""
-        with pytest.raises(NotImplementedError) as exc:
-            DagsterPartitionedDataset(
-                path="data/parts",
-                dataset={"type": "pandas.CSVDataset"},
-                partition={"type": "StaticPartitionsDefinition", "partition_keys": ["a", "b"]},
-                partition_mapping={"downstream": {"type": "AllPartitionMapping"}},
-            )
-        assert "AllPartitionMapping" in str(exc.value)
-        assert "StaticPartitionMapping" in str(exc.value)
-        assert "IdentityPartitionMapping" in str(exc.value)
-
-    def test_unsupported_partition_mapping_time_window_raises(self):
-        """Test that TimeWindowPartitionMapping raises NotImplementedError."""
-        with pytest.raises(NotImplementedError) as exc:
-            DagsterPartitionedDataset(
-                path="data/parts",
-                dataset={"type": "pandas.CSVDataset"},
-                partition={"type": "StaticPartitionsDefinition", "partition_keys": ["a", "b"]},
-                partition_mapping={"downstream": {"type": "TimeWindowPartitionMapping", "start_offset": -1}},
-            )
-        assert "TimeWindowPartitionMapping" in str(exc.value)
-        assert "StaticPartitionMapping" in str(exc.value)
-        assert "IdentityPartitionMapping" in str(exc.value)
-
-    def test_supported_identity_partition_mapping(self):
-        """Test that IdentityPartitionMapping is accepted."""
-        dataset = DagsterPartitionedDataset(
-            path="data/parts",
-            dataset={"type": "pandas.CSVDataset"},
-            partition={"type": "StaticPartitionsDefinition", "partition_keys": ["a", "b"]},
-            partition_mapping={"downstream": {"type": "IdentityPartitionMapping"}},
-        )
-        mappings = dataset._get_partition_mappings()
-        assert mappings is not None
-        assert isinstance(mappings["downstream"], dg.IdentityPartitionMapping)
-
-    def test_supported_static_partition_mapping(self):
-        """Test that StaticPartitionMapping is accepted."""
-        dataset = DagsterPartitionedDataset(
-            path="data/parts",
-            dataset={"type": "pandas.CSVDataset"},
-            partition={"type": "StaticPartitionsDefinition", "partition_keys": ["a", "b"]},
-            partition_mapping={
-                "downstream": {
-                    "type": "StaticPartitionMapping",
-                    "downstream_partition_keys_by_upstream_partition_key": {"a": "x", "b": "y"},
-                }
             },
-        )
+        }
+        with pytest.raises(DatasetError) as exc:
+            AbstractDataset.from_config("sales", config)
+        message = str(exc.value)
+        assert "'sales'" in message
+        assert "MultiPartitionsDefinition" in message
+        for kind in ("StaticPartitionsDefinition", "TimeWindowPartitionsDefinition", "DynamicPartitionsDefinition"):
+            assert kind in message
+
+
+class TestAcceptedMappings:
+    """Task 2.2: identity, static and time-window mappings are accepted."""
+
+    STATIC = {"type": "StaticPartitionsDefinition", "partition_keys": ["a", "b"]}
+    DAILY = {"type": "DailyPartitionsDefinition", "start_date": "2024-01-01"}
+
+    def test_identity_mapping(self):
+        mappings = _dataset(self.STATIC, partition_mapping={"down": {"type": "IdentityPartitionMapping"}})
+        assert isinstance(mappings._get_partition_mappings()["down"], dg.IdentityPartitionMapping)
+
+    def test_static_mapping(self):
+        mapping = {
+            "type": "StaticPartitionMapping",
+            "downstream_partition_keys_by_upstream_partition_key": {"a": "x", "b": "y"},
+        }
+        dataset = _dataset(self.STATIC, partition_mapping={"down": mapping})
+        assert isinstance(dataset._get_partition_mappings()["down"], dg.StaticPartitionMapping)
+
+    def test_time_window_mapping_with_offsets(self):
+        """A time-window mapping keeps its offsets."""
+        mapping = {"type": "dagster.TimeWindowPartitionMapping", "start_offset": -1, "end_offset": -1}
+        built = _dataset(self.DAILY, partition_mapping={"features": mapping})._get_partition_mappings()["features"]
+        assert isinstance(built, dg.TimeWindowPartitionMapping)
+        assert (built.start_offset, built.end_offset) == (-1, -1)
+
+    def test_mapping_keyed_by_a_dataset_pattern(self):
+        """A mapping keyed by `{namespace}.cleaned` applies to reads by the node that writes `eu.cleaned`."""
+        dataset = _dataset(self.DAILY, partition_mapping={"{namespace}.cleaned": {"type": "IdentityPartitionMapping"}})
         mappings = dataset._get_partition_mappings()
-        assert mappings is not None
-        assert isinstance(mappings["downstream"], dg.StaticPartitionMapping)
+        resolver = CatalogConfigResolver(config={"{namespace}.cleaned": {"type": "pandas.CSVDataset", "filepath": "x"}})
+
+        assert get_partition_mapping(mappings, ["eu.cleaned"], resolver) is mappings["{namespace}.cleaned"]
+
+    @pytest.mark.parametrize("mapping_type", ["AllPartitionMapping", "dagster.LastPartitionMapping"])
+    def test_other_mapping_is_rejected_with_the_dataset_pair(self, mapping_type):
+        """Another mapping type fails to load, and the error names the upstream and downstream datasets."""
+        config = {
+            "type": "kedro_dagster.DagsterPartitionedDataset",
+            "path": "data/parts",
+            "dataset": {"type": "pandas.CSVDataset"},
+            "partition": self.STATIC,
+            "partition_mapping": {"features": {"type": mapping_type}},
+        }
+        with pytest.raises(DatasetError) as exc:
+            AbstractDataset.from_config("cleaned", config)
+        message = str(exc.value)
+        assert "'cleaned'" in message and "'features'" in message
+        assert mapping_type.rsplit(".", 1)[-1] in message
+
+
+def _hourly_dataset(path: Path, **kwargs) -> DagsterPartitionedDataset:
+    return DagsterPartitionedDataset(
+        path=str(path),
+        dataset={"type": "pandas.CSVDataset"},
+        partition={"type": "HourlyPartitionsDefinition", "start_date": "2020-01-01-0000", "fmt": HOURLY_FMT},
+        filename_suffix=".csv",
+        **kwargs,
+    )
+
+
+class TestPerKeyAccess:
+    """Tasks 2.3 and 2.4: per-key loads, existence checks and writes."""
+
+    def test_one_hourly_key_is_loaded_with_one_existence_check_and_no_listing(self, tmp_path, monkeypatch):
+        """Loading one key of an hourly definition since 2020 lists nothing and checks one path."""
+        dataset = _hourly_dataset(tmp_path)
+        dataset.save_partitions({"2024-03-05-1300": pd.DataFrame({"x": [1]})})
+        monkeypatch.setattr(
+            dg.HourlyPartitionsDefinition,
+            "get_partition_keys",
+            lambda *args, **kwargs: pytest.fail("the keys of the definition were enumerated"),
+        )
+        counter = CountingFilesystem(dataset, monkeypatch)
+
+        assert dataset.missing_partitions(["2024-03-05-1300"]) == []
+        loaded = dataset.load_partitions(["2024-03-05-1300"])
+
+        assert list(loaded) == ["2024-03-05-1300"]
+        assert loaded["2024-03-05-1300"]().to_dict("list") == {"x": [1]}
+        assert counter.calls == ["exists"]
+
+    def test_custom_fmt_key_maps_to_its_file_name_and_is_listed_back(self, tmp_path):
+        """A key of an hourly definition with a custom fmt is stored at `<path>/<key><suffix>` and load() finds it."""
+        dataset = _hourly_dataset(tmp_path)
+        dataset.save_partitions({"2024-03-05-1300": pd.DataFrame({"x": [1]})})
+
+        assert (tmp_path / "2024-03-05-1300.csv").is_file()
+        assert list(dataset.load()) == ["2024-03-05-1300"]
+
+    def test_missing_partitions_returns_the_keys_that_are_not_stored(self, tmp_path):
+        dataset = _make_static_dataset(tmp_path)
+        assert dataset.missing_partitions(["p1", "p3", "p2"]) == ["p3"]
+
+    def test_save_partitions_calls_lazy_values(self, tmp_path):
+        """A callable value is called before it is saved when `save_lazily` is true."""
+        dataset = _hourly_dataset(tmp_path)
+        dataset.save_partitions({"2024-03-05-1300": lambda: pd.DataFrame({"x": [2]})})
+        assert dataset.load_partitions(["2024-03-05-1300"])["2024-03-05-1300"]().to_dict("list") == {"x": [2]}
+
+    def test_save_partitions_keeps_other_partitions_when_overwrite_is_true(self, tmp_path):
+        """Writing a second key with `overwrite: true` leaves the first partition in place."""
+        dataset = _hourly_dataset(tmp_path, overwrite=True)
+        dataset.save_partitions({"2024-03-05-1300": pd.DataFrame({"x": [1]})})
+        dataset.save_partitions({"2024-03-05-1400": pd.DataFrame({"x": [2]})})
+
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["2024-03-05-1300.csv", "2024-03-05-1400.csv"]
+
+
+class TestSaveValidatesKeys:
+    """Task 2.5: save() checks keys against static and time-window definitions only."""
+
+    def test_valid_static_key_is_saved(self, tmp_path):
+        dataset = _make_static_dataset(tmp_path)
+        dataset.save({"p1": pd.DataFrame({"x": [1]})})
+        assert (tmp_path / "data" / "03_primary" / "intermediate" / "p1").is_file()
+
+    def test_invalid_static_key_names_the_key(self, tmp_path):
+        dataset = _make_static_dataset(tmp_path)
+        with pytest.raises(DatasetError, match="p9"):
+            dataset.save({"p9": pd.DataFrame({"x": [1]})})
+
+    def test_invalid_time_key_names_the_key(self, tmp_path):
+        dataset = _dataset({"type": "DailyPartitionsDefinition", "start_date": "2024-01-01"}, path=str(tmp_path))
+        with pytest.raises(DatasetError, match="2024-13-01"):
+            dataset.save({"2024-13-01": pd.DataFrame({"x": [1]})})
+
+    def test_dynamic_keys_are_not_checked(self, tmp_path):
+        dataset = _dataset({"type": "DynamicPartitionsDefinition", "name": "files"}, path=str(tmp_path))
+        dataset.save({"anything": pd.DataFrame({"x": [1]})})
+        assert (tmp_path / "anything").is_file()
+
+
+class TestAllowMissingPartitions:
+    """Task 2.6: the `allow_missing_partitions` option."""
+
+    def test_default_is_false(self):
+        dataset = _dataset({"type": "StaticPartitionsDefinition", "partition_keys": ["a"]})
+        assert dataset.allow_missing_partitions is False
+        assert dataset._describe()["allow_missing_partitions"] is False
+
+    def test_option_is_stored_and_described(self):
+        dataset = _dataset(
+            {"type": "StaticPartitionsDefinition", "partition_keys": ["a"]}, allow_missing_partitions=True
+        )
+        assert dataset.allow_missing_partitions is True
+        assert dataset._describe()["allow_missing_partitions"] is True
+
+
+def test_load_returns_every_stored_partition_of_a_daily_definition(tmp_path):
+    """Task 2.7: load() returns every partition present in storage, as `kedro run` expects."""
+    dataset = _dataset(
+        {"type": "DailyPartitionsDefinition", "start_date": "2024-01-01"}, path=str(tmp_path), filename_suffix=".csv"
+    )
+    dataset.save({"2024-03-05": pd.DataFrame({"x": [1]}), "2024-03-06": pd.DataFrame({"x": [2]})})
+
+    loaded = dataset.load()
+
+    assert sorted(loaded) == ["2024-03-05", "2024-03-06"]
+    assert loaded["2024-03-06"]().to_dict("list") == {"x": [2]}

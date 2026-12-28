@@ -7,6 +7,36 @@ from typing import Any
 
 from .project_factory import KedroProjectOptions
 
+PARTITION_SCENARIOS_DIR = Path(__file__).resolve().parent / "partitions"
+
+
+def partition_scenario_folders() -> list[Path]:
+    """Return the scenario folders under `tests/scenarios/partitions/`, sorted by name."""
+    return sorted(path for path in PARTITION_SCENARIOS_DIR.iterdir() if (path / "pipeline_registry.py").exists())
+
+
+def options_from_scenario_folder(folder: str | Path, env: str = "base") -> KedroProjectOptions:
+    """Return project options that build the project of a scenario folder.
+
+    Parameters
+    ----------
+    folder : str or Path
+        Name of a folder under `tests/scenarios/partitions/`, or a path to any folder
+        that holds `pipeline_registry.py` and optionally `catalog.yml`, `dagster.yml`
+        and `parameters.yml`.
+    env : str
+        Kedro environment that receives the configuration files.
+
+    Returns
+    -------
+    KedroProjectOptions
+        Options for the scenario factory.
+    """
+    path = Path(folder)
+    if not path.is_absolute():
+        path = PARTITION_SCENARIOS_DIR / path
+    return KedroProjectOptions(env=env, scenario_folder=path)
+
 
 def dagster_executors_config() -> dict[str, Any]:
     return {
@@ -116,105 +146,6 @@ def options_exec_filebacked(env: str) -> KedroProjectOptions:
         "executors": dagster_executors_config(),
         "schedules": dagster_schedules_config(),
         "jobs": make_jobs_config(pipeline_name="__default__", executor="seq", schedule="daily"),
-    }
-
-    return KedroProjectOptions(
-        env=env, catalog=catalog, dagster=dagster, pipeline_registry_py=pipeline_registry_default()
-    )
-
-
-def options_partitioned_intermediate_output2(env: str) -> KedroProjectOptions:
-    """Partitioned intermediate and output2 with identity partition mapping."""
-    catalog = {
-        "input_ds": {"type": "MemoryDataset"},
-        "intermediate_ds": {
-            "type": "kedro_dagster.datasets.DagsterPartitionedDataset",
-            "path": "data/03_primary/intermediate",
-            "dataset": {"type": "pandas.CSVDataset", "save_args": {"index": False}},
-            "partition": {"type": "StaticPartitionsDefinition", "partition_keys": ["p1", "p2"]},
-            "partition_mapping": {"output2_ds": {"type": "IdentityPartitionMapping"}},
-        },
-        "output2_ds": {
-            "type": "kedro_dagster.datasets.DagsterPartitionedDataset",
-            "path": "data/08_reporting/output2",
-            "dataset": {"type": "pandas.CSVDataset", "save_args": {"index": False}},
-            "partition": {"type": "StaticPartitionsDefinition", "partition_keys": ["p1", "p2"]},
-        },
-        # Additional outputs referenced by the default test pipeline
-        "output3_ds": {"type": "MemoryDataset"},
-        "output4_ds": {"type": "MemoryDataset"},
-    }
-
-    dagster = {
-        "executors": {"seq": {"in_process": {}}},
-        "jobs": {"default": {"pipeline": {"pipeline_name": "__default__"}, "executor": "seq"}},
-    }
-
-    return KedroProjectOptions(
-        env=env, catalog=catalog, dagster=dagster, pipeline_registry_py=pipeline_registry_default()
-    )
-
-
-def options_partitioned_identity_mapping(env: str) -> KedroProjectOptions:
-    """Partition-mapping focused config for tests in test_partition_mappings.py."""
-    catalog = {
-        "input_ds": {"type": "MemoryDataset"},
-        "intermediate_ds": {
-            "type": "kedro_dagster.datasets.DagsterPartitionedDataset",
-            "path": "data/03_primary/intermediate",
-            "dataset": {"type": "pandas.CSVDataset", "save_args": {"index": False}},
-            "partition": {"type": "StaticPartitionsDefinition", "partition_keys": ["p1", "p2"]},
-            "partition_mapping": {"output2_ds": {"type": "IdentityPartitionMapping"}},
-        },
-        "output2_ds": {
-            "type": "kedro_dagster.datasets.DagsterPartitionedDataset",
-            "path": "data/08_reporting/output2",
-            "dataset": {"type": "pandas.CSVDataset", "save_args": {"index": False}},
-            "partition": {"type": "StaticPartitionsDefinition", "partition_keys": ["p1", "p2"]},
-        },
-    }
-
-    return KedroProjectOptions(env=env, catalog=catalog, pipeline_registry_py=pipeline_registry_default())
-
-
-def options_partitioned_static_mapping(env: str) -> KedroProjectOptions:
-    """Partitioned intermediate and output2 with a StaticPartitionMapping.
-
-    Upstream partitions: p1, p2
-    Downstream partitions (output2): a, b
-    Mapping: p1 -> a, p2 -> b
-    """
-    catalog = {
-        "input_ds": {"type": "MemoryDataset"},
-        "intermediate_ds": {
-            "type": "kedro_dagster.datasets.DagsterPartitionedDataset",
-            "path": "data/03_primary/intermediate",
-            "dataset": {"type": "pandas.CSVDataset", "save_args": {"index": False}},
-            "partition": {"type": "StaticPartitionsDefinition", "partition_keys": ["p1", "p2"]},
-            "partition_mapping": {
-                "output2_ds": {
-                    "type": "StaticPartitionMapping",
-                    "downstream_partition_keys_by_upstream_partition_key": {
-                        "p1": ["a"],
-                        "p2": ["b"],
-                    },
-                }
-            },
-        },
-        "output2_ds": {
-            "type": "kedro_dagster.datasets.DagsterPartitionedDataset",
-            "path": "data/08_reporting/output2",
-            "dataset": {"type": "pandas.CSVDataset", "save_args": {"index": False}},
-            "partition": {"type": "StaticPartitionsDefinition", "partition_keys": ["a", "b"]},
-        },
-        # Additional outputs referenced by the default test pipeline
-        "output3_ds": {"type": "MemoryDataset"},
-        "output4_ds": {"type": "MemoryDataset"},
-    }
-
-    dagster = {
-        "executors": {"seq": {"in_process": {}}},
-        "jobs": {"default": {"pipeline": {"pipeline_name": "__default__"}, "executor": "seq"}},
     }
 
     return KedroProjectOptions(
@@ -509,13 +440,15 @@ def options_group_name_metadata(env: str) -> KedroProjectOptions:
             },
         },
         "intermediate_ds": {"type": "MemoryDataset"},
+        # The outputs are persisted, so that they are assets.
         "output_custom_group": {
-            "type": "MemoryDataset",
+            "type": "pickle.PickleDataset",
+            "filepath": "data/output_custom_group.pkl",
             "metadata": {
                 "group_name": "custom_output_group",
             },
         },
-        "output_default_group": {"type": "MemoryDataset"},
+        "output_default_group": {"type": "pickle.PickleDataset", "filepath": "data/output_default_group.pkl"},
     }
     dagster = {
         "executors": {"seq": {"in_process": {}}},
@@ -639,9 +572,16 @@ def options_spaceflights_quickstart(env: str) -> KedroProjectOptions:
         "companies": {"type": "MemoryDataset"},
         "shuttles": {"type": "MemoryDataset"},
         "reviews": {"type": "MemoryDataset"},
-        # Intermediate data
-        "preprocessed_companies": {"type": "MemoryDataset"},
-        "preprocessed_shuttles": {"type": "MemoryDataset"},
+        # Intermediate data. The two preprocessed tables are persisted, as in the quickstart:
+        # the `parallel_data_processing` job holds their writers and not their reader.
+        "preprocessed_companies": {
+            "type": "pickle.PickleDataset",
+            "filepath": "data/02_intermediate/preprocessed_companies.pkl",
+        },
+        "preprocessed_shuttles": {
+            "type": "pickle.PickleDataset",
+            "filepath": "data/02_intermediate/preprocessed_shuttles.pkl",
+        },
         "model_input_table": {"type": "MemoryDataset"},
         # Data science outputs
         "X_train": {"type": "MemoryDataset"},

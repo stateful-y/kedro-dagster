@@ -1,0 +1,4 @@
+jobs:
+  split_sales:
+    pipeline:
+      pipeline_name: __default__

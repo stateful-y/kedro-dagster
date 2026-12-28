@@ -165,11 +165,23 @@ def _load_config_and_pipelines(env: str) -> tuple["KedroDagsterConfig", dict[str
     return dagster_config, registered_pipelines
 
 
+SCHEDULE_OFFSET_FIELDS = ("minute_of_hour", "hour_of_day", "day_of_week", "day_of_month")
+
+
 def _format_schedule(schedule: "ScheduleOptions | str") -> str:
-    """Render a job's schedule (named reference or inline options) for display."""
+    """Render a job's schedule (named reference or inline options) for display.
+
+    An inline schedule shows its cron expression, or else its offset fields,
+    for example ``hour_of_day=2``.
+    """
     if isinstance(schedule, str):
         return schedule
-    return getattr(schedule, "cron_schedule", None) or "<inline>"
+    if schedule.cron_schedule is not None:
+        return schedule.cron_schedule
+    offsets = [
+        f"{name}={getattr(schedule, name)}" for name in SCHEDULE_OFFSET_FIELDS if getattr(schedule, name) is not None
+    ]
+    return ",".join(offsets) or "<inline>"
 
 
 def resolve_job_patterns(env: str) -> None:

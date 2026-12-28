@@ -167,7 +167,7 @@ The Dagster UI opens at [http://127.0.0.1:3000](http://127.0.0.1:3000).
 
 ### Assets
 
-The "Assets" tab shows all assets generated from the Kedro datasets involved in the jobs defined in `dagster.yml`.
+The "Assets" tab shows one asset per persisted Kedro dataset of the pipelines that the jobs of `dagster.yml` use. In-memory datasets are not assets: their values exist only in the run that writes them. You can launch assets from this page. An asset run follows the same partition rules as a job run, and every Kedro hook fires in it.
 
 <figure markdown>
 ![List of assets involved in the specified jobs](../../assets/getting-started/asset_list_dark.png#only-dark){data-gallery="assets-dark"}
@@ -219,7 +219,7 @@ We can launch a job from its "Launchpad" sub-tab, here `parallel_data_processing
 
 ### Resources and Automation
 
-The "Resources" tab shows one Dagster IO Manager per Kedro dataset; these interface with each dataset's `save` and `load` methods.
+The "Resources" tab shows one Dagster IO Manager per persisted Kedro dataset, which calls the dataset's `save` and `load` methods, plus `kedro_memory_io_manager`, which passes in-memory values between steps.
 
 <figure markdown>
 ![List of the resources involved in the specified jobs](../../assets/getting-started/resource_list_dark.png#only-dark){data-gallery="resources-dark"}

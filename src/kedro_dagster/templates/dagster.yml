@@ -17,6 +17,8 @@ loggers:
 
 # Dagster schedules configuration
 schedules:
+  # A job of nodes with a time-window partition definition takes no `cron_schedule`. See
+  # https://kedro-dagster.readthedocs.io/en/latest/pages/how-to/use-partitions/
   daily: # Schedule name
     cron_schedule: "0 0 * * *" # Schedule parameters
 
@@ -35,6 +37,9 @@ jobs:
   #     - preprocess_companies_node
   #     - preprocess_shuttles_node
 
+  # A project with partitioned nodes declares one job per group of nodes (for example a
+  # daily job and a job with no key) in place of one job for `__default__`. See
+  # https://kedro-dagster.readthedocs.io/en/latest/pages/how-to/use-partitions/
   default:
     pipeline:
       pipeline_name: __default__

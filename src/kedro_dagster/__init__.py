@@ -10,7 +10,7 @@ except ModuleNotFoundError:
 from .catalog import CatalogTranslator
 from .dagster import ExecutorCreator, LoggerCreator, ScheduleCreator
 from .datasets import NOTHING_OUTPUT, DagsterNothingDataset, DagsterPartitionedDataset
-from .execution import execute_in_process, with_kedro_hooks
+from .execution import KedroRuns, execute_in_process, materialize, with_kedro_hooks
 from .kedro import KedroRunTranslator
 from .logging import (
     DagsterColoredFormatter,
@@ -50,4 +50,6 @@ __all__ = [
     "getLogger",
     "with_kedro_hooks",
     "execute_in_process",
+    "materialize",
+    "KedroRuns",
 ]

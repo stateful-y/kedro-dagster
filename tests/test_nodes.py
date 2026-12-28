@@ -50,13 +50,12 @@ class TestNodeTranslatorOps:
             hook_manager=context._hook_manager,
             env=env,
         )
-        named_io_managers, asset_partitions = catalog_translator.to_dagster()
+        named_io_managers = catalog_translator.to_dagster()
 
         node_translator = NodeTranslator(
             pipelines=[pipeline],
             catalog=context.catalog,
             hook_manager=context._hook_manager,
-            asset_partitions=asset_partitions,
             named_resources=named_io_managers,
             env=env,
             run_id=session.session_id,
@@ -67,43 +66,6 @@ class TestNodeTranslatorOps:
         assert isinstance(op, dg.OpDefinition)
 
         assert f"{env}__output2_ds_io_manager" in op.required_resource_keys
-
-    @pytest.mark.parametrize("env", ["base", "local"])
-    def test_partition_tags_and_name_suffix(self, env, request):
-        """Ensure op name suffix and tags include provided partition keys."""
-        options = request.getfixturevalue(f"kedro_project_exec_filebacked_output2_memory_{env}")
-        project_path = options.project_path
-        package_name = options.package_name
-
-        bootstrap_project(project_path)
-        session = KedroSession.create(project_path=project_path, env=env)
-        context = session.load_context()
-
-        project_module = importlib.import_module("kedro.framework.project")
-        project_module.configure_project(package_name)
-
-        pipeline = project_module.pipelines.get("__default__")
-
-        node_translator = NodeTranslator(
-            pipelines=[pipeline],
-            catalog=context.catalog,
-            hook_manager=context._hook_manager,
-            asset_partitions={},
-            named_resources={},
-            env=env,
-            run_id=session.session_id,
-        )
-
-        node = _get_node_producing_output(pipeline, "output2_ds")
-        partition_keys = {
-            "upstream_partition_key": "input_ds|a",
-            "downstream_partition_key": "output2_ds|a",
-        }
-        op = node_translator.create_op(node, partition_keys=partition_keys)
-
-        assert "__a" in op.name
-        assert op.tags.get("upstream_partition_key") == "input_ds|a"
-        assert op.tags.get("downstream_partition_key") == "output2_ds|a"
 
     @pytest.mark.parametrize("env", ["base", "local"])
     def test_handles_no_output_node(self, env, request):
@@ -127,13 +89,12 @@ class TestNodeTranslatorOps:
             hook_manager=context._hook_manager,
             env=env,
         )
-        named_io_managers, asset_partitions = catalog_translator.to_dagster()
+        named_io_managers = catalog_translator.to_dagster()
 
         node_translator = NodeTranslator(
             pipelines=[pipeline],
             catalog=context.catalog,
             hook_manager=context._hook_manager,
-            asset_partitions=asset_partitions,
             named_resources=named_io_managers,
             env=env,
             run_id=session.session_id,
@@ -141,9 +102,9 @@ class TestNodeTranslatorOps:
 
         no_out_node = next((n for n in pipeline.nodes if n.name == "sink"), None)
 
-        named_op_factories, named_assets = node_translator.to_dagster()
-        op_key = f"{format_node_name(no_out_node.name)}_graph"
-        assert op_key in named_op_factories
+        named_ops, named_assets = node_translator.to_dagster()
+        op_key = format_node_name(no_out_node.name)
+        assert op_key in named_ops
         assert format_node_name(no_out_node.name) not in named_assets
 
         op = node_translator.create_op(no_out_node)
@@ -184,13 +145,12 @@ class TestNodeTranslatorMultiIO:
             hook_manager=context._hook_manager,
             env=env,
         )
-        named_io_managers, asset_partitions = catalog_translator.to_dagster()
+        named_io_managers = catalog_translator.to_dagster()
 
         node_translator = NodeTranslator(
             pipelines=[pipeline],
             catalog=context.catalog,
             hook_manager=context._hook_manager,
-            asset_partitions=asset_partitions,
             named_resources=named_io_managers,
             env=env,
             run_id=session.session_id,
@@ -246,13 +206,12 @@ class TestNodeTranslatorNothing:
             hook_manager=context._hook_manager,
             env=env,
         )
-        named_io_managers, asset_partitions = catalog_translator.to_dagster()
+        named_io_managers = catalog_translator.to_dagster()
 
         node_translator = NodeTranslator(
             pipelines=[pipeline],
             catalog=context.catalog,
             hook_manager=context._hook_manager,
-            asset_partitions=asset_partitions,
             named_resources=named_io_managers,
             env=env,
             run_id=session.session_id,
@@ -315,13 +274,12 @@ class TestNodeTranslatorGroupName:
             hook_manager=context._hook_manager,
             env=env,
         )
-        named_io_managers, asset_partitions = catalog_translator.to_dagster()
+        named_io_managers = catalog_translator.to_dagster()
 
         node_translator = NodeTranslator(
             pipelines=[pipeline],
             catalog=context.catalog,
             hook_manager=context._hook_manager,
-            asset_partitions=asset_partitions,
             named_resources=named_io_managers,
             env=env,
             run_id=session.session_id,
@@ -374,13 +332,12 @@ class TestNodeTranslatorGroupName:
             hook_manager=context._hook_manager,
             env=env,
         )
-        named_io_managers, asset_partitions = catalog_translator.to_dagster()
+        named_io_managers = catalog_translator.to_dagster()
 
         node_translator = NodeTranslator(
             pipelines=[pipeline],
             catalog=context.catalog,
             hook_manager=context._hook_manager,
-            asset_partitions=asset_partitions,
             named_resources=named_io_managers,
             env=env,
             run_id=session.session_id,
@@ -388,15 +345,13 @@ class TestNodeTranslatorGroupName:
 
         _, named_assets = node_translator.to_dagster()
 
-        node1_asset = named_assets.get("node1")
-        assert node1_asset is not None, f"Asset node1 not found. Available: {list(named_assets.keys())}"
+        # node0 and its readers are linked by an in-memory dataset, so they share one asset.
+        node0_asset = named_assets.get("node0_set")
+        assert node0_asset is not None, f"Asset node0_set not found. Available: {list(named_assets.keys())}"
 
-        for spec in node1_asset.specs:
-            if "output_custom_group" in spec.key.path:
-                if spec.metadata:
-                    assert "group_name" not in spec.metadata, (
-                        "group_name should be removed from metadata dict and set as attribute"
-                    )
+        (spec,) = [spec for spec in node0_asset.specs if "output_custom_group" in spec.key.path]
+        assert spec.group_name == "custom_output_group"
+        assert "group_name" not in spec.metadata
 
 
 def _no_output(x):
@@ -437,11 +392,10 @@ class TestNodeOpReturnValue:
             catalog=catalog,
             hook_manager=mocker.Mock(),
             run_id="test_run",
-            asset_partitions={},
             named_resources={},
             env="base",
         ).create_op(pipeline.nodes[0])
 
-        result = op_def(dg.build_op_context(resources={}, op_config={}), input_data=5)
+        result = op_def(dg.build_op_context(resources={"io_manager": dg.mem_io_manager}, op_config={}), input_data=5)
 
         assert result == expected

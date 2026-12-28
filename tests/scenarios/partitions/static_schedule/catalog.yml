@@ -1,0 +1,20 @@
+raw_sales:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/01_raw/sales/
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.StaticPartitionsDefinition
+    partition_keys: ["eu", "us"]
+  partition_mapping:
+    clean_sales:
+      type: dagster.IdentityPartitionMapping
+
+clean_sales:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/02_intermediate/sales/
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.StaticPartitionsDefinition
+    partition_keys: ["eu", "us"]

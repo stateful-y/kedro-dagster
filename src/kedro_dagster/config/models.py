@@ -5,7 +5,7 @@ plugin into a single file. Models are ordered bottom-up by dependency.
 """
 
 from logging import getLogger
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -928,16 +928,38 @@ EXECUTOR_MAP: dict[str, ExecutorRegistration] = {
 class ScheduleOptions(BaseModel):
     """Options for defining Dagster schedules.
 
+    Which fields a schedule takes depends on the partition definition of its
+    job, and is checked when the schedules are created: a job with no
+    partition definition or with a static one needs ``cron_schedule``, and a
+    job with a time-window definition takes no ``cron_schedule`` and no
+    ``execution_timezone``, and sets the time of its runs with the offset
+    fields.
+
     Parameters
     ----------
-    cron_schedule : str
-        Cron expression for the schedule.
+    cron_schedule : str or None
+        Cron expression for the schedule. Required for a job with no
+        partition definition or with a static one, rejected for a job with a
+        time-window definition.
     execution_timezone : str or None
-        Timezone in which the schedule should execute.
+        Timezone in which the schedule should execute. Rejected for a job with
+        a time-window definition, whose schedule uses the time zone of the
+        definition.
     description : str or None
         Optional description of the schedule.
     metadata : dict[str, Any] or None
         Additional metadata for the schedule.
+    minute_of_hour : int or None
+        Minute after the end of each period at which the run starts. Hourly,
+        daily, weekly and monthly definitions.
+    hour_of_day : int or None
+        Hour at which the run starts. Daily, weekly and monthly definitions.
+    day_of_week : int or None
+        Day of the week on which the run starts, from 0 (Sunday) to 6
+        (Saturday). Weekly definitions.
+    day_of_month : int or None
+        Day of the month on which the run starts, from 1 to 31. Monthly
+        definitions.
 
     Examples
     --------
@@ -949,6 +971,8 @@ class ScheduleOptions(BaseModel):
             description: "Run every morning"
             metadata:
                 owner: data-platform
+        after_each_day:
+            hour_of_day: 2
     ```
 
     See Also
@@ -957,10 +981,16 @@ class ScheduleOptions(BaseModel):
         Builds Dagster schedule definitions from these options.
     """
 
-    cron_schedule: str
+    cron_schedule: str | None = None
     execution_timezone: str | None = None
     description: str | None = None
     metadata: dict[str, Any] | None = None
+    minute_of_hour: int | None = None
+    hour_of_day: int | None = None
+    day_of_week: int | None = None
+    day_of_month: int | None = None
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class PipelineOptions(BaseModel):
@@ -1069,6 +1099,189 @@ class JobOptions(BaseModel):
     loggers: list[LoggerOptions | str] | None = None
 
 
+class PartitionParamsOptions(BaseModel):
+    """Names of the Kedro parameters that receive the partition key of a run.
+
+    In a run with a partition key, kedro-dagster replaces the value of each of
+    these parameters with the run's value: the key, and the start and end of its
+    time window. A node that declares one of them as an exact input (for example
+    ``params:partition_key``) and reads a partitioned dataset runs once per key.
+    The names apply to the whole project, to jobs and to assets.
+
+    Parameters
+    ----------
+    key : str
+        Parameter that receives the partition key. Defaults to ``partition_key``.
+    start : str
+        Parameter that receives the start of the key's time window, in ISO 8601
+        format. Defaults to ``partition_start``.
+    end : str
+        Parameter that receives the end of the key's time window, in ISO 8601
+        format. Defaults to ``partition_end``.
+
+    Raises
+    ------
+    ValueError
+        If two of the three names are equal.
+
+    Examples
+    --------
+    ```yaml
+    partition_params:
+      key: run_date
+    ```
+
+    See Also
+    --------
+    `kedro_dagster.config.models.KedroDagsterConfig` :
+        Holds these options under ``partition_params``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = "partition_key"
+    start: str = "partition_start"
+    end: str = "partition_end"
+
+    @model_validator(mode="after")
+    def _check_distinct_names(self) -> "PartitionParamsOptions":
+        """Reject two fields that resolve to the same parameter name."""
+        fields = {"key": self.key, "start": self.start, "end": self.end}
+        for first, second in (("key", "start"), ("key", "end"), ("start", "end")):
+            if fields[first] == fields[second]:
+                raise ValueError(
+                    f"partition_params.{first} and partition_params.{second} are both '{fields[first]}'. "
+                    "The key, start and end parameters need three different names."
+                )
+        return self
+
+    @property
+    def names(self) -> tuple[str, str, str]:
+        """The key, start and end parameter names, in that order."""
+        return (self.key, self.start, self.end)
+
+
+class MemoryStorageOptions(BaseModel):
+    """Where kedro-dagster stores the values of in-memory datasets between steps.
+
+    The value of a ``MemoryDataset`` or of a dataset absent from the catalog is
+    stored by ``kedro_memory_io_manager`` as a pickle file under the base path,
+    then the id of the run, the step and the output name, so that the next step
+    can read it in another process. The values are scoped to the run that
+    wrote them and are not assets.
+
+    Parameters
+    ----------
+    base_path : str or None
+        Local folder or fsspec URL (``s3://``, ``gs://``, ``abfs://``) under
+        which the values are stored. A relative folder is relative to the
+        working directory of each process, as for the paths of the catalog.
+        ``None`` stores them under the storage folder of the Dagster instance.
+        An executor whose steps run on other hosts or containers needs a base
+        path that every step can reach.
+    credentials : str or None
+        Name of an entry of ``credentials.yml`` whose content opens the storage,
+        as fsspec storage options. ``None`` lets fsspec read credentials from
+        the environment of the process. Needs ``base_path``.
+
+    Raises
+    ------
+    ValueError
+        If ``credentials`` is set and ``base_path`` is not.
+
+    Examples
+    --------
+    ```yaml
+    memory_storage:
+      base_path: s3://my-bucket/kedro-dagster
+      credentials: memory_store
+    ```
+
+    See Also
+    --------
+    `kedro_dagster.config.models.KedroDagsterConfig` :
+        Holds these options under ``memory_storage``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    base_path: str | None = None
+    credentials: str | None = None
+
+    @model_validator(mode="after")
+    def _check_credentials_have_a_base_path(self) -> "MemoryStorageOptions":
+        """Reject credentials with no base path: the storage folder of the instance takes none."""
+        if self.credentials is not None and self.base_path is None:
+            raise ValueError(
+                "memory_storage.credentials is set and memory_storage.base_path is not. The credentials open the "
+                "storage of the base path, and the storage folder of the Dagster instance takes none. Set "
+                "memory_storage.base_path, or remove memory_storage.credentials."
+            )
+        return self
+
+
+MaxKeysPerRun = Annotated[int, Field(strict=True, gt=0)]
+"""A maximum number of keys per run: a positive integer."""
+
+
+class RangeRunNodeOptions(BaseModel):
+    """Range run settings of one node, under ``range_runs.nodes`` in ``dagster.yml``.
+
+    Parameters
+    ----------
+    max_keys_per_run : int or None
+        Maximum number of keys of a range run of the node. ``None`` takes the
+        project default.
+
+    See Also
+    --------
+    `kedro_dagster.config.models.RangeRunsOptions` :
+        Holds these options under ``nodes``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_keys_per_run: MaxKeysPerRun | None = None
+
+
+class RangeRunsOptions(BaseModel):
+    """Maximum number of keys per range run of the nodes that opt in to range runs.
+
+    A keyed node opts in to range runs with the Kedro node tag
+    ``kedro_dagster.range``. Its maximum is its value under ``nodes``, else
+    ``max_keys_per_run``, else 31.
+
+    Parameters
+    ----------
+    max_keys_per_run : int or None
+        Project default for the nodes that opt in. ``None`` keeps 31.
+    nodes : dict[str, RangeRunNodeOptions]
+        Settings of single nodes, by Kedro node name, such as ``eu.load_sales``
+        for a namespaced node. Each node must be held by a registered pipeline
+        and carry the tag.
+
+    Examples
+    --------
+    ```yaml
+    range_runs:
+      max_keys_per_run: 31
+      nodes:
+        load_sales:
+          max_keys_per_run: 90
+    ```
+
+    See Also
+    --------
+    `kedro_dagster.config.models.KedroDagsterConfig` :
+        Holds these options under ``range_runs``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_keys_per_run: MaxKeysPerRun | None = None
+    nodes: dict[str, RangeRunNodeOptions] = Field(default_factory=dict)
+
+
 class KedroDagsterConfig(BaseModel):
     """Main configuration class representing the ``dagster.yml`` structure.
 
@@ -1084,6 +1297,19 @@ class KedroDagsterConfig(BaseModel):
         Mapping of job names to job options. A key containing ``{placeholder}``
         markers is a job factory whose concrete jobs are derived from the Kedro
         pipeline namespaces (see `kedro_dagster.factory`).
+    partition_params : PartitionParamsOptions or None
+        Names of the parameters that receive the partition key of a run, for
+        the whole project. ``None`` keeps the default names ``partition_key``,
+        ``partition_start`` and ``partition_end``. A block in
+        ``conf/<env>/dagster.yml`` replaces the base block whole.
+    memory_storage : MemoryStorageOptions or None
+        Where the values of in-memory datasets are stored between steps.
+        ``None`` stores them under the storage folder of the Dagster instance.
+        A block in ``conf/<env>/dagster.yml`` replaces the base block whole.
+    range_runs : RangeRunsOptions or None
+        Maximum number of keys per range run of the nodes tagged
+        ``kedro_dagster.range``. ``None`` gives each such node 31. A block in
+        ``conf/<env>/dagster.yml`` replaces the base block whole.
 
     Examples
     --------
@@ -1104,12 +1330,27 @@ class KedroDagsterConfig(BaseModel):
           pipeline_name: __default__
         executor: sequential
         schedule: daily
+
+    partition_params:
+      key: run_date
+
+    memory_storage:
+      base_path: s3://my-bucket/kedro-dagster
+
+    range_runs:
+      max_keys_per_run: 31
     ```
 
     See Also
     --------
     `kedro_dagster.config.models.get_dagster_config` :
         Loads and returns an instance of this class.
+    `kedro_dagster.config.models.PartitionParamsOptions` :
+        Names of the partition parameters.
+    `kedro_dagster.config.models.MemoryStorageOptions` :
+        Storage of the values of in-memory datasets.
+    `kedro_dagster.config.models.RangeRunsOptions` :
+        Maximum number of keys per range run.
     """
 
     model_config = ConfigDict(validate_assignment=True, extra="forbid")
@@ -1125,6 +1366,9 @@ class KedroDagsterConfig(BaseModel):
             "(see `kedro_dagster.factory`); a key without markers is a literal job."
         ),
     )
+    partition_params: PartitionParamsOptions | None = None
+    memory_storage: MemoryStorageOptions | None = None
+    range_runs: RangeRunsOptions | None = None
 
     @model_validator(mode="before")
     @classmethod

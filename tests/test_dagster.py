@@ -52,6 +52,20 @@ class MockConfig:
         self.executors = executors or {}
 
 
+def _unpartitioned_job(name):
+    """Return a job with one op and no partition definition."""
+
+    @dg.op
+    def noop():
+        return None
+
+    @dg.job(name=name)
+    def job():
+        noop()
+
+    return job
+
+
 class TestScheduleCreator:
     @pytest.mark.parametrize("env", ["base", "local"])
     def test_schedule_creator_uses_named_schedule(self, env, request):
@@ -73,17 +87,16 @@ class TestScheduleCreator:
             hook_manager=context._hook_manager,
             env=env,
         )
-        named_io_managers, asset_partitions = catalog_translator.to_dagster()
+        named_io_managers = catalog_translator.to_dagster()
         node_translator = NodeTranslator(
             pipelines=[default_pipeline],
             catalog=context.catalog,
             hook_manager=context._hook_manager,
-            asset_partitions=asset_partitions,
             named_resources={**named_io_managers, "io_manager": dg.fs_io_manager},
             env=env,
             run_id=session.session_id,
         )
-        named_op_factories, named_assets = node_translator.to_dagster()
+        named_ops, named_assets = node_translator.to_dagster()
 
         # Create loggers for PipelineTranslator
         logger_creator = LoggerCreator(dagster_config=dagster_config)
@@ -96,8 +109,7 @@ class TestScheduleCreator:
             project_path=str(project_path),
             env=env,
             named_assets=named_assets,
-            asset_partitions=asset_partitions,
-            named_op_factories=named_op_factories,
+            named_ops=named_ops,
             named_resources={**named_io_managers, "io_manager": dg.fs_io_manager},
             named_executors={"seq": dg.in_process_executor},
             named_loggers=named_loggers,
@@ -153,7 +165,7 @@ class TestScheduleCreator:
         assert "Schedule named 'unknown' for job 'default' not found" in str(e.value)
         assert "Available schedules: []" in str(e.value)
 
-    def test_schedule_creator_with_inline_schedule(self, monkeypatch):
+    def test_schedule_creator_with_inline_schedule(self):
         """Test ScheduleCreator handling inline schedule configurations in job definitions."""
 
         inline_schedule = ScheduleOptions(
@@ -163,18 +175,8 @@ class TestScheduleCreator:
         # Create a mock config with no global schedules
         mock_config = MockConfig(schedules={}, jobs={"job_with_inline_schedule": MockJob(schedule=inline_schedule)})
 
-        # Mock the actual schedule creation to avoid Dagster validation issues
-        def mock_create_schedule(*args, **kwargs):
-            name = kwargs.get("name", "test_schedule")
-            cron_schedule = kwargs.get("cron_schedule", "0 0 * * *")
-            mock_schedule = type("MockSchedule", (), {"name": name, "cron_schedule": cron_schedule})()
-            return mock_schedule
-
-        # Patch ScheduleDefinition creation
-        monkeypatch.setattr("dagster.ScheduleDefinition", mock_create_schedule)
-
         schedule_creator = ScheduleCreator(
-            dagster_config=mock_config, named_jobs={"job_with_inline_schedule": "mock_job"}
+            dagster_config=mock_config, named_jobs={"job_with_inline_schedule": _unpartitioned_job("job")}
         )
         schedules = schedule_creator.create_schedules()
 
@@ -208,7 +210,7 @@ class TestScheduleCreator:
         )
         assert "Available schedules: ['available_schedule']" in str(exc_info.value)
 
-    def test_schedule_creator_mixed_schedule_types(self, monkeypatch):
+    def test_schedule_creator_mixed_schedule_types(self):
         """Test ScheduleCreator handling mixed schedule types (strings and inline configs)."""
 
         inline_schedule = ScheduleOptions(
@@ -225,21 +227,11 @@ class TestScheduleCreator:
             },
         )
 
-        # Mock the actual schedule creation to avoid Dagster validation issues
-        def mock_create_schedule(*args, **kwargs):
-            name = kwargs.get("name", "test_schedule")
-            cron_schedule = kwargs.get("cron_schedule", "0 0 * * *")
-            mock_schedule = type("MockSchedule", (), {"name": name, "cron_schedule": cron_schedule})()
-            return mock_schedule
-
-        # Patch ScheduleDefinition creation
-        monkeypatch.setattr("dagster.ScheduleDefinition", mock_create_schedule)
-
         # Create mock jobs dictionary for ScheduleCreator
         mock_jobs = {
-            "job_with_string_ref": "mock_job_1",
-            "job_with_inline": "mock_job_2",
-            "job_without_schedule": "mock_job_3",
+            "job_with_string_ref": _unpartitioned_job("job_1"),
+            "job_with_inline": _unpartitioned_job("job_2"),
+            "job_without_schedule": _unpartitioned_job("job_3"),
         }
 
         schedule_creator = ScheduleCreator(dagster_config=mock_config, named_jobs=mock_jobs)

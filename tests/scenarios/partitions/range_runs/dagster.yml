@@ -1,0 +1,24 @@
+jobs:
+  load_sales:
+    pipeline:
+      pipeline_name: load
+  score_sales:
+    pipeline:
+      pipeline_name: scoring
+  audit_sales:
+    pipeline:
+      pipeline_name: audit
+  clean_regions:
+    pipeline:
+      pipeline_name: regions
+  summarize_sales:
+    pipeline:
+      pipeline_name: summary
+
+# --8<-- [start:range_runs]
+range_runs:
+  max_keys_per_run: 10   # default: 31
+  nodes:
+    measure:
+      max_keys_per_run: 20
+# --8<-- [end:range_runs]

@@ -1,0 +1,8 @@
+jobs:
+  clean_sales:
+    pipeline:
+      pipeline_name: __default__
+    schedule:
+      # A static definition has no time window: each tick at 03:00 requests one
+      # run per key.
+      cron_schedule: "0 3 * * *"

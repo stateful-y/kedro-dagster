@@ -19,7 +19,9 @@ from kedro_dagster.config import (
     KedroDagsterConfig,
     LoggerOptions,
     MultiprocessExecutorOptions,
+    PartitionParamsOptions,
     PipelineOptions,
+    RangeRunsOptions,
     ScheduleOptions,
 )
 
@@ -617,3 +619,91 @@ class TestKedroDagsterConfigHypothesis:
         dumped = instance.model_dump()
         restored = KedroDagsterConfig.model_validate(dumped)
         assert restored == instance
+
+
+class TestPartitionParams:
+    """Task 6.1: the names of the partition parameters, one set for the project."""
+
+    def test_default_names(self):
+        assert KedroDagsterConfig().partition_params is None
+        assert PartitionParamsOptions().names == ("partition_key", "partition_start", "partition_end")
+
+    def test_renamed_key(self):
+        config = KedroDagsterConfig(partition_params={"key": "run_date"})
+        assert config.partition_params.names == ("run_date", "partition_start", "partition_end")
+
+    def test_two_equal_names_are_rejected(self):
+        with pytest.raises(ValidationError) as excinfo:
+            KedroDagsterConfig(partition_params={"key": "partition_start"})
+        assert "partition_params.key and partition_params.start are both 'partition_start'" in str(excinfo.value)
+
+    def test_misspelled_field_is_rejected(self):
+        with pytest.raises(ValidationError) as excinfo:
+            KedroDagsterConfig(partition_params={"kye": "run_date"})
+        assert "kye" in str(excinfo.value)
+
+    def test_job_entry_has_no_partition_params(self):
+        with pytest.raises(ValidationError) as excinfo:
+            JobOptions(pipeline={"pipeline_name": "__default__"}, partition_params={"key": "run_date"})
+        assert "partition_params" in str(excinfo.value)
+
+
+class TestRangeRuns:
+    """Task 11.1: the `range_runs` block of `dagster.yml`."""
+
+    def test_no_block(self):
+        assert KedroDagsterConfig().range_runs is None
+        assert RangeRunsOptions() == RangeRunsOptions(max_keys_per_run=None, nodes={})
+
+    def test_project_default_and_node_value(self):
+        config = KedroDagsterConfig(
+            range_runs={"max_keys_per_run": 14, "nodes": {"eu.load_sales": {"max_keys_per_run": 60}}}
+        )
+        assert config.range_runs.max_keys_per_run == 14
+        assert config.range_runs.nodes["eu.load_sales"].max_keys_per_run == 60
+
+    @pytest.mark.parametrize(
+        ("block", "location"),
+        [
+            ({"max_keys_per_run": 0}, "range_runs.max_keys_per_run"),
+            ({"max_keys_per_run": "7"}, "range_runs.max_keys_per_run"),
+            ({"nodes": {"load_sales": {"max_keys_per_run": -1}}}, "range_runs.nodes.load_sales.max_keys_per_run"),
+        ],
+        ids=["zero", "string", "negative-node-value"],
+    )
+    def test_value_that_is_not_a_positive_integer_is_rejected(self, block, location):
+        with pytest.raises(ValidationError) as excinfo:
+            KedroDagsterConfig(range_runs=block)
+        assert location in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        ("block", "location"),
+        [
+            ({"max_key_per_run": 7}, "range_runs.max_key_per_run"),
+            ({"nodes": {"load_sales": {"max_key_per_run": 7}}}, "range_runs.nodes.load_sales.max_key_per_run"),
+        ],
+        ids=["block", "node-entry"],
+    )
+    def test_misspelled_field_is_rejected(self, block, location):
+        with pytest.raises(ValidationError) as excinfo:
+            KedroDagsterConfig(range_runs=block)
+        assert location in str(excinfo.value)
+
+
+class TestScheduleOffsets:
+    """Task 8.1: the cron expression is optional, and the offset fields are checked by name."""
+
+    def test_offset_fields_without_cron(self):
+        schedule = ScheduleOptions(hour_of_day=2, minute_of_hour=30)
+        assert schedule.cron_schedule is None
+        assert (schedule.minute_of_hour, schedule.hour_of_day, schedule.day_of_week, schedule.day_of_month) == (
+            30,
+            2,
+            None,
+            None,
+        )
+
+    def test_misspelled_offset_field_is_rejected(self):
+        with pytest.raises(ValidationError) as excinfo:
+            KedroDagsterConfig.model_validate({"schedules": {"nightly": {"hour_of_dy": 2}}})
+        assert "hour_of_dy" in str(excinfo.value)

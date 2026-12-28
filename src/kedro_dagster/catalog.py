@@ -14,6 +14,8 @@ See Also
 
 import base64
 import json
+import pickle
+from collections.abc import Mapping, Sequence
 from logging import getLogger
 from os import PathLike
 from pathlib import PurePosixPath
@@ -24,19 +26,27 @@ from kedro.io import MemoryDataset
 from kedro.pipeline import Pipeline
 from pydantic import ConfigDict, create_model
 
+from kedro_dagster._partitions import default_partition_mapping, is_tracking_dataset, resolve_upstream_keys
 from kedro_dagster.datasets.partitioned_dataset import DagsterPartitionedDataset
 from kedro_dagster.utils import (
     _create_pydantic_model_from_dict,
     _is_param_name,
     format_dataset_name,
     format_node_name,
+    get_asset_key_from_dataset_name,
     get_dataset_from_catalog,
+    get_mlflow_run_metadata,
     is_nothing_asset_name,
+    unformat_asset_name,
 )
 
 if TYPE_CHECKING:
     from kedro.io import AbstractDataset, CatalogProtocol
+    from kedro.pipeline.node import Node
     from pluggy import PluginManager
+    from pydantic import BaseModel
+
+    from kedro_dagster._partitions import PartitionPlan
 
 LOGGER = getLogger(__name__)
 
@@ -169,6 +179,342 @@ def _get_dataset_preview_metadata(dataset: "AbstractDataset") -> dict[str, dg.Me
     return {"kedro_dataset_preview": _metadata_value_from_preview(preview_value, preview_type)}
 
 
+def _describe_keys(keys: list[str]) -> str:
+    return ", ".join(f"'{key}'" for key in keys) if keys else "no key"
+
+
+def _describe_run_keys(keys: list[str]) -> str:
+    """Describe the keys of a run: the run key, or the bounds of a range."""
+    if len(keys) == 1:
+        return f"the run key '{keys[0]}'"
+    return f"the {len(keys)} keys of the range '{keys[0]}' to '{keys[-1]}'"
+
+
+def step_partition_key_range(context: dg.InputContext | dg.OutputContext) -> dg.PartitionKeyRange | None:
+    """Return the range of keys of a range run, from the step context, or `None`.
+
+    A range run has both range tags and no ``dagster/partition`` tag. A context
+    built outside a run has no step context and gives `None`.
+    """
+    try:
+        step_context = context.step_context
+    except dg.DagsterInvariantViolationError:
+        return None
+    if step_context.has_partition_key or not step_context.has_partition_key_range:
+        return None
+    return step_context.partition_key_range
+
+
+class _DatasetAccess:
+    """Read and write one Kedro dataset for the IO manager of a Dagster run.
+
+    In a run with a partition key, a `DagsterPartitionedDataset` is read for the keys that
+    the resolved mapping selects and written for the run key only. In a range run, it is
+    read for the union of the selections of the keys of the range and written for exactly
+    those keys. Every other access loads or saves the whole dataset.
+    """
+
+    def __init__(
+        self,
+        dataset: "AbstractDataset",
+        dataset_name: str,
+        nodes: dict[str, "Node"],
+        partition_plan: "PartitionPlan | None",
+        asset_key: dg.AssetKey,
+        mlflow_config: "BaseModel | None",
+    ):
+        self.dataset = dataset
+        self.dataset_name = dataset_name
+        self.nodes = nodes
+        self.groups = partition_plan.grouping.groups if partition_plan is not None else {}
+        self.mappings = partition_plan.mappings if partition_plan is not None else {}
+        self.asset_key = asset_key
+        self.mlflow_config = mlflow_config
+        self.partitioned = isinstance(dataset, DagsterPartitionedDataset)
+        self.partitions_def = (
+            dataset._get_partitions_definition() if isinstance(dataset, DagsterPartitionedDataset) else None
+        )
+        self.links_nodes = is_tracking_dataset(dataset) and (
+            partition_plan is None or dataset_name not in partition_plan.persisted
+        )
+
+    def node(self, context: dg.InputContext | dg.OutputContext) -> "Node | None":
+        """Return the Kedro node of the op that reads or writes the dataset."""
+        return self.nodes.get(context.op_def.name)
+
+    def run_keys(self, context: dg.InputContext | dg.OutputContext, node: "Node | None") -> list[str] | None:
+        """Return the keys that the run covers for a node of a key group, or `None` for a run with no key.
+
+        A run with a key covers that key. A range run covers every key of its
+        range, which the step context of the run gives, expanded with the
+        definition of the node's group.
+        """
+        group_def = self.groups.get(node.name) if node is not None else None
+        if group_def is None:
+            return None
+        if context.has_partition_key:
+            return [context.partition_key]
+        key_range = step_partition_key_range(context)
+        if key_range is None:
+            return None
+        return list(group_def.get_partition_keys_in_range(key_range))
+
+    def load(self, context: dg.InputContext, node: "Node | None") -> Any:
+        dataset, upstream_def = self.dataset, self.partitions_def
+        keys = self.run_keys(context, node)
+        group_def = self.groups.get(node.name) if node is not None else None
+        if (
+            node is None
+            or keys is None
+            or group_def is None
+            or upstream_def is None
+            or not isinstance(dataset, DagsterPartitionedDataset)
+        ):
+            return dataset.load()
+
+        mapping = self.mappings.get((node.name, self.dataset_name))
+        if mapping is None:
+            mapping = default_partition_mapping(group_def, upstream_def)
+        instance = context.instance if isinstance(upstream_def, dg.DynamicPartitionsDefinition) else None
+        selection = resolve_upstream_keys(group_def, upstream_def, mapping, keys, instance=instance)
+        missing = [*selection.missing, *dataset.missing_partitions(selection.expected)]
+        requested = len(selection.expected) + len(selection.missing)
+
+        if not dataset.allow_missing_partitions:
+            if missing:
+                raise ValueError(
+                    f"Node '{node.name}' reads {requested} partition(s) of '{self.dataset_name}' for "
+                    f"{_describe_run_keys(keys)}, and {len(missing)} of them are missing: {_describe_keys(missing)}. "
+                    f"Write these partitions first, or set `allow_missing_partitions: true` in the catalog entry of "
+                    f"'{self.dataset_name}' to read only the partitions that exist."
+                )
+            if requested == 0 and not isinstance(mapping, dg.TimeWindowPartitionMapping):
+                raise ValueError(
+                    f"Node '{node.name}' reads no partition of '{self.dataset_name}' for "
+                    f"{_describe_run_keys(keys)}: the partition mapping selects none. Map the key under "
+                    f"`partition_mapping`, or set `allow_missing_partitions: true` in the catalog entry of "
+                    f"'{self.dataset_name}'."
+                )
+        return dataset.load_partitions([key for key in selection.expected if key not in missing])
+
+    def save(self, context: dg.OutputContext, node: "Node | None", obj: Any) -> None:
+        keys = self.run_keys(context, node)
+        written: list[str] = []
+        if isinstance(self.dataset, DagsterPartitionedDataset):
+            returned = list(obj) if isinstance(obj, dict) else []
+            if keys is not None:
+                if not isinstance(obj, dict) or set(returned) != set(keys):
+                    node_name = node.name if node else context.op_def.name
+                    if len(keys) == 1:
+                        raise ValueError(
+                            f"Node '{node_name}' returned the keys {_describe_keys(returned)} for "
+                            f"'{self.dataset_name}', but the run for the key {_describe_keys(keys)} writes exactly "
+                            "that key. Return a dictionary whose only key is the run key."
+                        )
+                    absent = [key for key in keys if key not in returned]
+                    extra = [key for key in returned if key not in keys]
+                    raise ValueError(
+                        f"Node '{node_name}' returned {len(returned)} keys for '{self.dataset_name}', but the run "
+                        f"for {_describe_run_keys(keys)} writes exactly those keys. Missing: "
+                        f"{_describe_keys(absent)}. Not in the range: {_describe_keys(extra)}. Return a dictionary "
+                        "with one entry per key of the range."
+                    )
+                self.dataset.save_partitions(obj)
+            else:
+                self.dataset.save(obj)
+                self._register_dynamic_keys(context, returned)
+            written = returned
+        else:
+            self.dataset.save(obj)
+        self._record_materializations(context, keys, written)
+
+    def _register_dynamic_keys(self, context: dg.OutputContext, written: list[str]) -> None:
+        """Register the keys that a run with no key wrote to a dynamic definition."""
+        if not isinstance(self.partitions_def, dg.DynamicPartitionsDefinition) or not written:
+            return
+        name = self.partitions_def.name
+        if name is None:  # A definition built from a function has no registered keys.
+            return
+        try:
+            instance = context.step_context.instance
+        except dg.DagsterInvariantViolationError:
+            context.log.warning(f"No Dagster instance: the keys written to '{self.dataset_name}' are not registered.")
+            return
+        new_keys = [key for key in written if not instance.has_dynamic_partition(name, key)]
+        if new_keys:
+            instance.add_dynamic_partitions(name, new_keys)
+
+    def _record_materializations(self, context: dg.OutputContext, keys: list[str] | None, written: list[str]) -> None:
+        """Record the materializations of a write.
+
+        A dataset that links nodes is not an asset and records nothing. In a job
+        run, a run with a key records one event per key it covers, and a run with
+        no key records one event with no key. When a run with no key wrote
+        partitions, which only a writer of all keys does, its event lists them in
+        the ``written_keys`` metadata: the asset of such a dataset is
+        unpartitioned, and Dagster's asset backfill fails on an event with a key
+        for it. In an asset run, Dagster records the event of the output, and
+        this method only adds the MLflow run metadata and ``written_keys`` to it.
+        """
+        if self.links_nodes:
+            return
+        run_metadata = get_mlflow_run_metadata(self.mlflow_config)
+        metadata: dict[str, Any] = (
+            {**run_metadata, "mlflow_run_url": dg.MetadataValue.url(run_metadata["mlflow_run_url"])}
+            if run_metadata is not None
+            else {}
+        )
+        if self.partitioned and keys is None:
+            metadata["written_keys"] = dg.MetadataValue.json(list(written))
+
+        if context.has_asset_key:
+            # Dagster records the asset run's own event, for the run's key or with no key.
+            if metadata:
+                context.add_output_metadata(metadata)
+            return
+
+        partitions: list[str | None] = [None]
+        if keys is not None:
+            # A partitioned dataset records the keys in the order the node wrote them.
+            partitions = list(written) if self.partitioned else list(keys)
+        for partition in partitions:
+            context.log_event(
+                dg.AssetMaterialization(asset_key=self.asset_key, partition=partition, metadata=metadata or None)
+            )
+
+
+KEDRO_MEMORY_IO_MANAGER_KEY = "kedro_memory_io_manager"
+
+
+class KedroMemoryIOManager(dg.IOManager):
+    """IO manager that passes the values of in-memory datasets between the steps of a run.
+
+    A ``MemoryDataset`` or a dataset absent from the catalog has no Kedro IO
+    manager. This IO manager stores its value as a pickle file at
+    ``<base_path>/<run id>/<step key>/<output name>.pickle``, read and written
+    with fsspec. It ignores partition keys and ranges, because one run covers
+    one key or one range. A step that reads the value loads it from the run
+    that produced it, which in a re-execution from failure is the earlier run
+    whose step wrote it.
+
+    Parameters
+    ----------
+    base_path : str
+        Local folder or fsspec URL under which the values are stored.
+    storage_options : Mapping[str, Any] or None
+        fsspec storage options, from the ``credentials.yml`` entry named by
+        ``memory_storage.credentials``.
+
+    See Also
+    --------
+    `kedro_dagster.config.models.MemoryStorageOptions` :
+        The ``memory_storage`` block of ``dagster.yml`` that sets the base path.
+    """
+
+    def __init__(self, base_path: str, storage_options: Mapping[str, Any] | None = None) -> None:
+        from fsspec.core import url_to_fs
+
+        self._fs, root = url_to_fs(str(base_path), **dict(storage_options or {}))
+        self._root = root.rstrip("/")
+
+    def _path(self, identifier: Sequence[str]) -> str:
+        return "/".join([self._root, *identifier]) + ".pickle"
+
+    def _display(self, path: str) -> str:
+        """Return a path as the user wrote the base path: with its protocol, unless it is local."""
+        protocols = (self._fs.protocol,) if isinstance(self._fs.protocol, str) else self._fs.protocol
+        return path if "file" in protocols else self._fs.unstrip_protocol(path)
+
+    def handle_output(self, context: dg.OutputContext, obj: Any) -> None:
+        """Store the value under the run, the step and the output of ``context``.
+
+        Raises
+        ------
+        TypeError
+            If the value cannot be pickled. No file is written.
+        """
+        try:
+            data = pickle.dumps(obj)
+        except Exception as error:
+            raise TypeError(
+                f"The value of the in-memory dataset '{unformat_asset_name(context.name)}' cannot be pickled, so it "
+                "cannot pass to the next step: kedro_memory_io_manager stores it as a pickle file. Return a value "
+                "that pickle can serialize, or save the dataset with a catalog entry."
+            ) from error
+        path = self._path(context.get_identifier())
+        self._fs.makedirs(path.rsplit("/", 1)[0], exist_ok=True)
+        with self._fs.open(path, "wb") as file:
+            file.write(data)
+
+    def load_input(self, context: dg.InputContext) -> Any:
+        """Load the value stored by the step that produced it.
+
+        Raises
+        ------
+        ValueError
+            If the input has no upstream output.
+        FileNotFoundError
+            If no value is stored for the input, as when the steps of a run
+            run on hosts that do not share the base path.
+        """
+        upstream = context.upstream_output
+        if upstream is None:
+            raise ValueError(f"The input '{context.name}' has no upstream output to load an in-memory value from.")
+        path = self._path(upstream.get_identifier())
+        if not self._fs.exists(path):
+            raise FileNotFoundError(
+                f"No value of the in-memory dataset '{unformat_asset_name(upstream.name)}' is stored at "
+                f"'{self._display(path)}'. "
+                "The step that writes it stores the value under `memory_storage.base_path` of dagster.yml, or under "
+                "the storage folder of the Dagster instance when it is not set. Set `memory_storage.base_path` to "
+                "storage that every step of the run can reach."
+            )
+        with self._fs.open(path, "rb") as file:
+            return pickle.load(file)  # noqa: S301 - this IO manager wrote the file in the run that produced the value.
+
+
+def kedro_memory_io_manager(
+    base_path: str | None = None, storage_options: Mapping[str, Any] | None = None
+) -> dg.IOManagerDefinition:
+    """Return the definition of `kedro_dagster.catalog.KedroMemoryIOManager`.
+
+    The definition has no Dagster configuration, so the storage options, which
+    can hold credentials, do not appear in the configuration of a resource.
+
+    Parameters
+    ----------
+    base_path : str or None, optional
+        Local folder or fsspec URL. ``None`` uses the storage folder of the
+        Dagster instance of the run.
+    storage_options : Mapping[str, Any] or None, optional
+        fsspec storage options.
+
+    Returns
+    -------
+    IOManagerDefinition
+        IO manager definition registered under ``kedro_memory_io_manager``.
+        When ``base_path`` is ``None``, initializing the resource raises a
+        ``ValueError`` if the run has no Dagster instance.
+    """
+
+    # Dagster shows the name of this function as the type of the resource.
+    def kedro_memory_io_manager(init_context: dg.InitResourceContext) -> KedroMemoryIOManager:
+        path = base_path
+        if path is None:
+            if init_context.instance is None:
+                raise ValueError(
+                    "kedro_memory_io_manager needs a Dagster instance to store in-memory values when "
+                    "`memory_storage.base_path` is not set."
+                )
+            path = init_context.instance.storage_directory()
+        return KedroMemoryIOManager(path, storage_options)
+
+    return dg.IOManagerDefinition(
+        resource_fn=kedro_memory_io_manager,
+        description="Stores the values of Kedro in-memory datasets between the steps of a run.",
+    )
+
+
 class CatalogTranslator:
     """Translate Kedro datasets into Dagster IO managers.
 
@@ -182,6 +528,11 @@ class CatalogTranslator:
         Kedro hook manager used to invoke dataset hooks.
     env : str
         Kedro environment (used to namespace resource keys).
+    partition_plan : PartitionPlan or None
+        Result of the load-time partition step: groups, asset plans and resolved mappings.
+    mlflow_config : BaseModel or None
+        kedro-mlflow configuration of the Kedro context. When set, materialization events
+        carry the metadata of the active MLflow run.
 
     See Also
     --------
@@ -197,11 +548,15 @@ class CatalogTranslator:
         pipelines: list["Pipeline"],
         hook_manager: "PluginManager",
         env: str,
+        partition_plan: "PartitionPlan | None" = None,
+        mlflow_config: "BaseModel | None" = None,
     ):
         self._catalog = catalog
         self._pipelines = pipelines
         self._hook_manager = hook_manager
         self._env = env
+        self._partition_plan = partition_plan
+        self._mlflow_config = mlflow_config
 
     def _create_dataset_config(self, dataset: "AbstractDataset") -> Any:
         """Create a Pydantic model class capturing dataset configuration.
@@ -244,9 +599,7 @@ class CatalogTranslator:
         )
         return DatasetConfig
 
-    def _translate_dataset(
-        self, dataset: "AbstractDataset", dataset_name: str
-    ) -> tuple[dg.IOManagerDefinition, Any, Any]:
+    def _translate_dataset(self, dataset: "AbstractDataset", dataset_name: str) -> dg.IOManagerDefinition:
         """Create a configurable IO manager class for a single Kedro dataset.
 
         Parameters
@@ -258,9 +611,8 @@ class CatalogTranslator:
 
         Returns
         -------
-        tuple[IOManagerDefinition, Any, Any]
-            3-tuple of (IO manager instance, partitions_def,
-            partition_mappings).
+        IOManagerDefinition
+            IO manager of the dataset.
 
         See Also
         --------
@@ -270,17 +622,16 @@ class CatalogTranslator:
             Partition-aware dataset wrapper.
         """
 
-        asset_name = format_dataset_name(dataset_name)
-
-        partitions_def, partition_mappings = None, None
-        if isinstance(dataset, DagsterPartitionedDataset):
-            partitions_def = dataset._get_partitions_definition()
-            partition_mappings = dataset._get_partition_mappings()
-
         DatasetConfig = self._create_dataset_config(dataset)
-
+        access = _DatasetAccess(
+            dataset=dataset,
+            dataset_name=dataset_name,
+            nodes={format_node_name(node.name): node for node in sum(self._pipelines, start=Pipeline([])).nodes},
+            partition_plan=self._partition_plan,
+            asset_key=get_asset_key_from_dataset_name(dataset_name, self._env),
+            mlflow_config=self._mlflow_config,
+        )
         hook_manager = self._hook_manager
-        named_nodes = {format_node_name(node.name): node for node in sum(self._pipelines, start=Pipeline([])).nodes}
 
         class ConfigurableDatasetIOManager(DatasetConfig, dg.ConfigurableIOManager):  # type: ignore[valid-type]
             def handle_output(self, context: dg.OutputContext, obj) -> None:  # type: ignore[no-untyped-def]
@@ -290,37 +641,12 @@ class CatalogTranslator:
                 Kedro hooks when the calling op corresponds to a known Kedro
                 node.
                 """
-                node_name = context.op_def.name
-                is_node_op = node_name in named_nodes
-
-                if is_node_op:
+                node = access.node(context)
+                if node is not None:
                     context.log.info("Executing `before_dataset_saved` Kedro hook.")
-                    node = named_nodes[node_name]
-                    hook_manager.hook.before_dataset_saved(
-                        dataset_name=dataset_name,
-                        data=obj,
-                        node=node,
-                    )
+                    hook_manager.hook.before_dataset_saved(dataset_name=dataset_name, data=obj, node=node)
 
-                partition = None
-                # Partition key passed via op tags for fanned-out ops
-                if "downstream_partition_key" in context.op_def.tags:
-                    downstream_partition_key = context.op_def.tags["downstream_partition_key"]
-                    if asset_name == downstream_partition_key.split("|")[0]:
-                        partition = downstream_partition_key.split("|")[1]
-                # Partition key passed via context for asset jobs
-                # Prefer Dagster's asset partition when available, otherwise fall back to plain partition_key
-                elif getattr(context, "has_asset_partitions", False):
-                    partition = context.asset_partition_key
-                elif getattr(context, "has_partition_key", False):
-                    partition = context.partition_key
-
-                if partition is not None and isinstance(obj, dict) and set(obj.keys()) != {partition}:
-                    raise ValueError(
-                        f"Expected data for downstream partition to be a dict with key '{partition}' but got: {obj}"
-                    )
-
-                dataset.save(obj)
+                access.save(context, node, obj)
 
                 try:
                     preview_metadata = _get_dataset_preview_metadata(dataset)
@@ -330,13 +656,9 @@ class CatalogTranslator:
                     if preview_metadata and hasattr(context, "add_output_metadata"):
                         context.add_output_metadata(preview_metadata)
 
-                if is_node_op:
+                if node is not None:
                     context.log.info("Executing `after_dataset_saved` Kedro hook.")
-                    hook_manager.hook.after_dataset_saved(
-                        dataset_name=dataset_name,
-                        data=obj,
-                        node=node,
-                    )
+                    hook_manager.hook.after_dataset_saved(dataset_name=dataset_name, data=obj, node=node)
 
             def load_input(self, context: dg.InputContext) -> Any:
                 """Load an input through the underlying Kedro dataset.
@@ -345,43 +667,16 @@ class CatalogTranslator:
                 Kedro hooks when the calling op corresponds to a known Kedro
                 node.
                 """
-                node_name = context.op_def.name
-                is_node_op = node_name in named_nodes
-
-                if is_node_op:
+                node = access.node(context)
+                if node is not None:
                     context.log.info("Executing `before_dataset_loaded` Kedro hook.")
-                    node = named_nodes[node_name]
-                    hook_manager.hook.before_dataset_loaded(
-                        dataset_name=dataset_name,
-                        node=node,
-                    )
+                    hook_manager.hook.before_dataset_loaded(dataset_name=dataset_name, node=node)
 
-                data = dataset.load()
+                data = access.load(context, node)
 
-                partition = None
-                # Partition key passed via op tags for fanned-out ops
-                if "upstream_partition_key" in context.op_def.tags:
-                    upstream_partition_key = context.op_def.tags["upstream_partition_key"]
-                    if asset_name == upstream_partition_key.split("|")[0]:
-                        partition = upstream_partition_key.split("|")[1]
-                # Partition key passed via context for asset jobs
-                # Prefer Dagster's asset partition when available, otherwise fall back to plain partition_key
-                elif getattr(context, "has_asset_partitions", False):
-                    partition = context.asset_partition_key
-                elif getattr(context, "has_partition_key", False):
-                    partition = context.partition_key
-
-                if partition is not None and isinstance(data, dict):
-                    data = {partition: data.get(partition)}
-
-                if is_node_op:
+                if node is not None:
                     context.log.info("Executing `after_dataset_loaded` Kedro hook.")
-                    node = named_nodes[node_name]
-                    hook_manager.hook.after_dataset_loaded(
-                        dataset_name=dataset_name,
-                        data=data,
-                        node=node,
-                    )
+                    hook_manager.hook.after_dataset_loaded(dataset_name=dataset_name, data=data, node=node)
 
                 return data
 
@@ -393,15 +688,16 @@ class CatalogTranslator:
         # Instantiate without args; defaults are embedded in the DatasetConfig
         io_manager_instance = ConfigurableDatasetIOManagerClass()
 
-        return io_manager_instance, partitions_def, partition_mappings
+        return io_manager_instance
 
-    def to_dagster(self) -> tuple[dict[str, dg.IOManagerDefinition], dict[str, dict[str, Any]]]:
-        """Generate IO managers and partitions for all Kedro datasets referenced by pipelines.
+    def to_dagster(self) -> dict[str, dg.IOManagerDefinition]:
+        """Generate the IO managers of the Kedro datasets referenced by the pipelines.
 
         Returns
         -------
-        tuple[dict[str, IOManagerDefinition], dict[str, dict[str, Any]]]
-            2-tuple of (named IO managers, asset partition definitions).
+        dict[str, IOManagerDefinition]
+            IO manager of each persisted dataset, keyed
+            ``<env>__<dataset>_io_manager``.
 
         Notes
         -----
@@ -410,7 +706,6 @@ class CatalogTranslator:
         """
         LOGGER.info("Translating Kedro catalog to Dagster IO managers...")
         named_io_managers: dict[str, dg.IOManagerDefinition] = {}
-        asset_partitions: dict[str, dict[str, Any]] = {}
 
         for dataset_name in sum(self._pipelines, start=Pipeline([])).datasets():
             if _is_param_name(dataset_name) or is_nothing_asset_name(self._catalog, dataset_name):
@@ -421,23 +716,14 @@ class CatalogTranslator:
             dataset = get_dataset_from_catalog(self._catalog, dataset_name)
             if dataset is None:
                 LOGGER.debug(
-                    f"Dataset `{dataset_name}` not in catalog. It will be handled by default IO manager `io_manager`."
+                    f"Dataset `{dataset_name}` not in catalog. Its value passes between steps through `kedro_memory_io_manager`."
                 )
                 continue
 
             if isinstance(dataset, MemoryDataset):
                 continue
 
-            io_manager, partitions_def, partition_mappings = self._translate_dataset(dataset, dataset_name)
-            named_io_managers[f"{self._env}__{asset_name}_io_manager"] = io_manager
+            named_io_managers[f"{self._env}__{asset_name}_io_manager"] = self._translate_dataset(dataset, dataset_name)
 
-            if partitions_def is not None:
-                asset_partitions[asset_name] = {
-                    "partitions_def": partitions_def,
-                    "partition_mappings": partition_mappings,
-                }
-
-        LOGGER.debug(
-            f"Translated {len(named_io_managers)} IO manager(s) with {len(asset_partitions)} partition definition(s)"
-        )
-        return named_io_managers, asset_partitions
+        LOGGER.debug(f"Translated {len(named_io_managers)} IO manager(s)")
+        return named_io_managers

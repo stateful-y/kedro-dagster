@@ -1,0 +1,9 @@
+executors:
+  sequential:
+    in_process: {}
+
+jobs:
+  clean_sales:
+    pipeline:
+      pipeline_name: __default__
+    executor: sequential

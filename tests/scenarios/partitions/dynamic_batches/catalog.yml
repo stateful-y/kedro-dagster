@@ -1,0 +1,23 @@
+batch_archive:
+  type: pandas.CSVDataset
+  filepath: data/01_raw/batch_archive.csv
+
+raw_batches:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/01_raw/batches/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.DynamicPartitionsDefinition
+    name: batches
+
+clean_batches:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/02_intermediate/batches/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.DynamicPartitionsDefinition
+    name: batches

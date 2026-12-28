@@ -1,0 +1,7 @@
+companies:
+  type: pandas.CSVDataset
+  filepath: data/01_raw/companies.csv
+
+report:
+  type: pandas.CSVDataset
+  filepath: data/08_reporting/report.csv

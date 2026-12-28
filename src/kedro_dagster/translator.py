@@ -5,6 +5,7 @@ into a Dagster code location composed of assets, jobs, resources, schedules
 and loggers. It bootstraps the Kedro session, loads configuration,
 translates the catalog and nodes, and wires the resulting definitions together."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from logging import getLogger
 from pathlib import Path
@@ -12,14 +13,15 @@ from typing import TYPE_CHECKING
 
 import dagster as dg
 
-from kedro_dagster.catalog import CatalogTranslator
-from kedro_dagster.config import get_dagster_config
+from kedro_dagster._partitions import PartitionPlan, plan_partitions
+from kedro_dagster.catalog import KEDRO_MEMORY_IO_MANAGER_KEY, CatalogTranslator, kedro_memory_io_manager
+from kedro_dagster.config import MemoryStorageOptions, PartitionParamsOptions, RangeRunsOptions, get_dagster_config
 from kedro_dagster.dagster import (
     ExecutorCreator,
     LoggerCreator,
     ScheduleCreator,
 )
-from kedro_dagster.execution import KedroJob
+from kedro_dagster.execution import KedroRuns
 from kedro_dagster.factory import expand_job_factories
 from kedro_dagster.kedro import KedroRunTranslator
 from kedro_dagster.nodes import NodeTranslator
@@ -45,7 +47,10 @@ class DagsterCodeLocation:
     Attributes
     ----------
     named_assets : dict[str, AssetSpec | AssetsDefinition]
-        Dictionary of named Dagster assets.
+        Graph-backed asset of each linked set of nodes, keyed by its graph
+        name (for example ``clean_set``), and the ``AssetSpec`` of each
+        persisted dataset that no translated node writes, keyed by the
+        dataset name.
     named_resources : dict[str, ResourceDefinition]
         Dictionary of named Dagster resources.
     named_jobs : dict[str, JobDefinition]
@@ -60,8 +65,8 @@ class DagsterCodeLocation:
         keep working.
     named_loggers : dict[str, LoggerDefinition]
         Dictionary of named Dagster loggers.
-    kedro_jobs : dict[str, KedroJob]
-        Kedro data of each job, by Dagster job name. Pass it to
+    kedro_runs : KedroRuns
+        Kedro data of the jobs and assets of the code location. Pass it to
         `kedro_dagster.execution.with_kedro_hooks` and
         `kedro_dagster.execution.execute_in_process`.
 
@@ -78,7 +83,7 @@ class DagsterCodeLocation:
     named_schedules: dict[str, dg.ScheduleDefinition]
     named_sensors: dict[str, dg.SensorDefinition]
     named_loggers: dict[str, dg.LoggerDefinition]
-    kedro_jobs: dict[str, KedroJob] = field(default_factory=dict)
+    kedro_runs: KedroRuns = field(default_factory=KedroRuns)
 
 
 class KedroProjectTranslator:
@@ -190,21 +195,103 @@ class KedroProjectTranslator:
             Calls this to determine which pipelines to translate.
         """
         # Lazy import to avoid circular dependency
-        from kedro.framework.project import find_pipelines, pipelines
+        from kedro.framework.project import pipelines
 
         if translate_all:
-            return list(find_pipelines().values())
+            return list(pipelines.values())
 
-        defined_pipelines = []
-        for job_config in dagster_config.jobs.values():
+        return list(self._get_job_pipelines(dagster_config).values())
+
+    @staticmethod
+    def _get_job_pipelines(dagster_config: "BaseModel") -> dict[str, "Pipeline"]:
+        """Return the filtered Kedro pipeline of each declared job, by job name."""
+        from kedro.framework.project import pipelines
+
+        job_pipelines = {}
+        for job_name, job_config in (dagster_config.jobs or {}).items():
             pipeline_config = job_config.pipeline.model_dump()
-
             pipeline_name = pipeline_config.get("pipeline_name", "__default__")
             filter_params = get_filter_params_dict(pipeline_config)
-            pipeline = pipelines.get(pipeline_name).filter(**filter_params)
-            defined_pipelines.append(pipeline)
+            job_pipelines[job_name] = pipelines.get(pipeline_name).filter(**filter_params)
+        return job_pipelines
 
-        return defined_pipelines
+    def plan_partitions(self, dagster_config: "BaseModel", defined_pipelines: list["Pipeline"]) -> PartitionPlan:
+        """Run the load-time partition step over every registered pipeline.
+
+        Parameters
+        ----------
+        dagster_config : BaseModel
+            Validated configuration for Kedro-Dagster, with job factories expanded.
+        defined_pipelines : list[Pipeline]
+            Kedro pipelines to translate.
+
+        Returns
+        -------
+        PartitionPlan
+            Groups, job definitions, asset plans and resolved mappings.
+
+        See Also
+        --------
+        `kedro_dagster.translator.KedroProjectTranslator.to_dagster` :
+            Calls this before building the translators.
+        """
+        from kedro.framework.project import pipelines
+        from kedro.pipeline import Pipeline
+
+        registered = sum(pipelines.values(), start=Pipeline([]))
+        translated = {node.name for pipeline in defined_pipelines for node in pipeline.nodes}
+        partition_params = dagster_config.partition_params or PartitionParamsOptions()
+        range_runs = dagster_config.range_runs or RangeRunsOptions()
+        return plan_partitions(
+            pipeline=registered,
+            catalog=self._catalog,
+            jobs=self._get_job_pipelines(dagster_config),
+            translated=translated,
+            partition_params=partition_params.names,
+            max_keys_per_run=range_runs.max_keys_per_run,
+            range_nodes={name: options.max_keys_per_run for name, options in range_runs.nodes.items()},
+        )
+
+    def create_memory_io_manager(self, dagster_config: "BaseModel") -> dg.IOManagerDefinition:
+        """Build the IO manager of in-memory values from the ``memory_storage`` block.
+
+        Parameters
+        ----------
+        dagster_config : BaseModel
+            Validated configuration for Kedro-Dagster.
+
+        Returns
+        -------
+        IOManagerDefinition
+            Definition of `kedro_dagster.catalog.KedroMemoryIOManager`, opened
+            with the ``credentials.yml`` entry that ``memory_storage.credentials``
+            names, if any.
+
+        Raises
+        ------
+        ValueError
+            If ``memory_storage.credentials`` names no entry of ``credentials.yml``,
+            or an entry that is not a mapping.
+        """
+        options = dagster_config.memory_storage or MemoryStorageOptions()
+        storage_options = None
+        if options.credentials is not None:
+            credentials = self._context._get_config_credentials()
+            if options.credentials not in credentials:
+                raise ValueError(
+                    f"`memory_storage.credentials` in dagster.yml names '{options.credentials}', which is not an "
+                    f"entry of credentials.yml. Add the entry '{options.credentials}' to credentials.yml, or remove "
+                    "`memory_storage.credentials`."
+                )
+            entry = credentials[options.credentials]
+            if not isinstance(entry, Mapping):
+                raise ValueError(
+                    f"The entry '{options.credentials}' of credentials.yml, which `memory_storage.credentials` names, "
+                    "is not a mapping. Give it the fsspec storage options of the base path, such as `key`, `secret` "
+                    "and `client_kwargs`."
+                )
+            storage_options = dict(entry)
+        return kedro_memory_io_manager(options.base_path, storage_options)
 
     def to_dagster(self, translate_all: bool = False) -> DagsterCodeLocation:
         """Translate the Kedro project into a Dagster code location.
@@ -212,8 +299,11 @@ class KedroProjectTranslator:
         Parameters
         ----------
         translate_all : bool, optional
-            Whether to translate all pipelines or only those referenced
-            in the ``dagster.yml`` configuration.
+            Whether to translate every registered pipeline or only those
+            referenced in the ``dagster.yml`` configuration. With ``True``,
+            the datasets of pipelines that no job refers to are assets that
+            can be launched from the asset page, and their ``written_by``
+            metadata reads ``no declared job``.
 
         Returns
         -------
@@ -262,26 +352,39 @@ class KedroProjectTranslator:
         named_loggers = self.logger_creator.create_loggers()
 
         defined_pipelines = self.get_defined_pipelines(dagster_config=dagster_config, translate_all=translate_all)
+        partition_plan = self.plan_partitions(dagster_config, defined_pipelines)
+        kedro_runs = KedroRuns(
+            kedro_run=kedro_run_resource,
+            hook_manager=self._context._hook_manager,
+            catalog=self._catalog,
+            pipelines={name: frozenset(node.name for node in pipeline.nodes) for name, pipeline in pipelines.items()},
+            tracking_sets=partition_plan.tracking_sets,
+            range_maxima=partition_plan.range_maxima,
+        )
         self.catalog_translator = CatalogTranslator(
             catalog=self._catalog,
             pipelines=defined_pipelines,
             hook_manager=self._context._hook_manager,
             env=self._env,
+            partition_plan=partition_plan,
+            mlflow_config=mlflow_config,
         )
-        named_io_managers, asset_partitions = self.catalog_translator.to_dagster()
+        named_io_managers = self.catalog_translator.to_dagster()
         named_resources |= named_io_managers
+        named_resources[KEDRO_MEMORY_IO_MANAGER_KEY] = self.create_memory_io_manager(dagster_config)
 
         self.node_translator = NodeTranslator(
             pipelines=defined_pipelines,
             catalog=self._catalog,
             hook_manager=self._context._hook_manager,
             run_id=self._session_id,
-            asset_partitions=asset_partitions,
             named_resources=named_resources,
             env=self._env,
             mlflow_config=mlflow_config,
+            partition_plan=partition_plan,
+            kedro_runs=kedro_runs,
         )
-        named_op_factories, named_assets = self.node_translator.to_dagster()
+        named_ops, named_assets = self.node_translator.to_dagster()
 
         self.executor_creator = ExecutorCreator(dagster_config=dagster_config)
         named_executors = self.executor_creator.create_executors()
@@ -294,12 +397,13 @@ class KedroProjectTranslator:
             env=self._env,
             run_id=self._session_id,
             named_assets=named_assets,
-            asset_partitions=asset_partitions,
-            named_op_factories=named_op_factories,
+            named_ops=named_ops,
             named_resources=named_resources,
             named_executors=named_executors,
             named_loggers=named_loggers,
             enable_mlflow=is_mlflow_enabled() and hasattr(self._context, "mlflow"),
+            partition_plan=partition_plan,
+            kedro_runs=kedro_runs,
         )
         named_jobs = self.pipeline_translator.to_dagster()
 
@@ -316,5 +420,5 @@ class KedroProjectTranslator:
             named_schedules=named_schedules,
             named_sensors={},
             named_loggers=named_loggers,
-            kedro_jobs=self.pipeline_translator.kedro_jobs,
+            kedro_runs=kedro_runs,
         )

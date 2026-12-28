@@ -1,19 +1,25 @@
 """Partitioned dataset implementation for Kedro-Dagster integration."""
 
 import copy
-import operator
-import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from copy import deepcopy
-from pathlib import Path
 from typing import Any, cast
 
 import dagster as dg
-from cachetools import cachedmethod
 from kedro.io.core import _load_obj
 from kedro_datasets.partitions import PartitionedDataset
 
 TYPE_KEY = "type"
+SUPPORTED_DEFINITIONS = (
+    dg.StaticPartitionsDefinition,
+    dg.TimeWindowPartitionsDefinition,
+    dg.DynamicPartitionsDefinition,
+)
+SUPPORTED_MAPPINGS = (
+    dg.IdentityPartitionMapping,
+    dg.StaticPartitionMapping,
+    dg.TimeWindowPartitionMapping,
+)
 _DEFAULT_PACKAGES = ["dagster.", ""]
 
 
@@ -69,18 +75,37 @@ def parse_dagster_definition(
 
 
 class DagsterPartitionedDataset(PartitionedDataset):
-    """Kedro dataset that enables Dagster partitioning.
+    """Kedro dataset whose partitions are the partitions of a Dagster partition definition.
 
-    This dataset wraps Kedro's `PartitionedDataset` to expose Dagster partition
-    definitions and mappings. It validates partition types at instantiation and
-    only supports a limited subset of Dagster's partition features.
+    A Dagster job or asset that writes or reads this dataset is partitioned by its
+    definition, and each run processes one partition key, or one range of keys. Outside
+    Dagster, for example with `kedro run`, the dataset behaves as Kedro's
+    `PartitionedDataset`: it loads every partition present in storage and saves every
+    partition it is given.
 
-    **Supported Partition Types**:
-        - `StaticPartitionsDefinition`: Fixed list of partition keys
+    The partition with key `K` is stored at `path` joined with `K` followed by
+    `filename_suffix`, and is read and written with the dataset configured under
+    `dataset`.
 
-    **Supported Partition Mappings**:
-        - `StaticPartitionMapping`: Explicit upstream→downstream key mapping
-        - `IdentityPartitionMapping`: 1:1 mapping with matching keys
+    Accepted definitions, given under `partition`:
+
+    - `StaticPartitionsDefinition`: a fixed list of keys.
+    - `TimeWindowPartitionsDefinition` and its subclasses `HourlyPartitionsDefinition`,
+      `DailyPartitionsDefinition`, `WeeklyPartitionsDefinition` and
+      `MonthlyPartitionsDefinition`.
+    - `DynamicPartitionsDefinition`: keys registered in the Dagster instance. A run with
+      no key that writes partitions of this dataset registers the keys it wrote.
+
+    Any other definition, such as a `MultiPartitionsDefinition`, is rejected when the
+    catalog is loaded.
+
+    Accepted mappings, given under `partition_mapping` on the upstream dataset and keyed
+    by the name of the downstream dataset, or by a dataset pattern that matches it:
+    `IdentityPartitionMapping`, `StaticPartitionMapping` and
+    `TimeWindowPartitionMapping`. A mapping applies to the reads of this dataset by the
+    node that writes the downstream dataset. With no mapping, a node reads the same key
+    when the two definitions are equal, and the periods that fall inside its own period
+    when both are time-window definitions.
 
     Parameters
     ----------
@@ -91,7 +116,7 @@ class DagsterPartitionedDataset(PartitionedDataset):
     partition : dict[str, Any]
         Partition definition config or type.
     partition_mapping : dict[str, Any] or None
-        Optional downstream partition mappings.
+        Optional mappings, keyed by downstream dataset name or pattern.
     filepath_arg : str
         Arg name in underlying dataset to pass the resolved path.
     filename_suffix : str
@@ -103,15 +128,40 @@ class DagsterPartitionedDataset(PartitionedDataset):
     fs_args : dict[str, Any] or None
         Filesystem args for the underlying dataset.
     overwrite : bool
-        Whether to overwrite on save.
+        Whether `save` removes the storage location before it writes. A Dagster run
+        never removes the partitions it does not write.
     save_lazily : bool
         Whether to save lazily.
     metadata : dict[str, Any] or None
         Arbitrary metadata.
+    allow_missing_partitions : bool
+        Whether a read of this dataset accepts selected partitions that are missing from
+        storage. When true, the reading node receives only the partitions that exist.
+        When false, the run fails and names the missing keys. This replaces the
+        `allow_nonexistent_upstream_partitions` argument of `TimeWindowPartitionMapping`,
+        which is not accepted.
+
+    Raises
+    ------
+    ValueError
+        If the definition or a mapping is of a kind that is not accepted.
+
+    See Also
+    --------
+    `kedro_dagster.datasets.nothing_dataset.DagsterNothingDataset` :
+        Dataset with no data that orders its writer before its readers.
+    `kedro_dagster.catalog.CatalogTranslator` :
+        Translates these datasets into Dagster IO managers.
+
+    Notes
+    -----
+    The default format of hourly keys, `%Y-%m-%d-%H:%M`, puts a colon in the file name,
+    which some storage systems reject. Set `fmt` on the definition, for example
+    `fmt: "%Y-%m-%d-%H%M"`, to store hourly partitions under names with no colon.
 
     Examples
     --------
-    Basic usage with ``StaticPartitionsDefinition``:
+    A static definition:
 
     ```yaml
     my_partitioned_dataset:
@@ -119,12 +169,32 @@ class DagsterPartitionedDataset(PartitionedDataset):
       path: data/partitions/
       dataset:
         type: pandas.CSVDataset
+      filename_suffix: .csv
       partition:
         type: dagster.StaticPartitionsDefinition
         partition_keys: ["A", "B", "C"]
     ```
 
-    With ``StaticPartitionMapping``:
+    A daily dataset read one day late by the node that writes `features`:
+
+    ```yaml
+    cleaned:
+      type: kedro_dagster.DagsterPartitionedDataset
+      path: data/02_intermediate/cleaned/
+      dataset:
+        type: pandas.ParquetDataset
+      filename_suffix: .parquet
+      partition:
+        type: dagster.DailyPartitionsDefinition
+        start_date: "2024-01-01"
+      partition_mapping:
+        features:
+          type: dagster.TimeWindowPartitionMapping
+          start_offset: -1
+          end_offset: -1
+    ```
+
+    Renamed static keys:
 
     ```yaml
     upstream:
@@ -143,28 +213,30 @@ class DagsterPartitionedDataset(PartitionedDataset):
             2.csv: 20.csv
     ```
 
-    With ``IdentityPartitionMapping``:
+    Hourly keys with no colon, and a dynamic definition whose partitions may be missing:
 
     ```yaml
-    upstream:
+    readings:
       type: kedro_dagster.DagsterPartitionedDataset
-      path: data/02_raw/upstream/
+      path: data/01_raw/readings/
+      dataset:
+        type: pandas.CSVDataset
+      filename_suffix: .csv
+      partition:
+        type: dagster.HourlyPartitionsDefinition
+        start_date: "2024-01-01-0000"
+        fmt: "%Y-%m-%d-%H%M"
+
+    files:
+      type: kedro_dagster.DagsterPartitionedDataset
+      path: data/01_raw/files/
       dataset:
         type: pickle.PickleDataset
       partition:
-        type: dagster.StaticPartitionsDefinition
-        partition_keys: ["2024-01.pkl", "2024-02.pkl"]
-      partition_mapping:
-        downstream:
-          type: dagster.IdentityPartitionMapping
+        type: dagster.DynamicPartitionsDefinition
+        name: files
+      allow_missing_partitions: true
     ```
-
-    See Also
-    --------
-    `kedro_dagster.datasets.nothing_dataset.DagsterNothingDataset` :
-        Companion sentinel dataset for Nothing-typed assets.
-    `kedro_dagster.catalog.CatalogTranslator` :
-        Translates these datasets into Dagster IO managers.
     """
 
     def __init__(
@@ -182,11 +254,8 @@ class DagsterPartitionedDataset(PartitionedDataset):
         overwrite: bool = False,
         save_lazily: bool = True,
         metadata: dict[str, Any] | None = None,
+        allow_missing_partitions: bool = False,
     ):
-        # Must be set before super().__init__() because the parent constructor
-        # calls self._invalidate_caches(), which clears this dict.
-        self._partition_cache: dict[Any, Any] = {}
-
         super().__init__(
             path=path,
             dataset=dataset,
@@ -199,6 +268,8 @@ class DagsterPartitionedDataset(PartitionedDataset):
             save_lazily=save_lazily,
             metadata=metadata,
         )
+
+        self._allow_missing_partitions = allow_missing_partitions
 
         partition = partition if isinstance(partition, dict) else {"type": partition}
         self._validate_partitions_definition(partition)
@@ -235,24 +306,21 @@ class DagsterPartitionedDataset(PartitionedDataset):
             raise ValueError("Partition definition must contain the 'type' key.")
 
     def _validate_partition_definition_type(self) -> None:
-        """Validate that only StaticPartitionsDefinition is used.
+        """Validate that the partition definition is of a supported kind.
 
         Raises
         ------
-        NotImplementedError
-            If partition definition type is not supported.
+        ValueError
+            If the definition is not a static, time-window or dynamic definition.
         """
-        # Check if it's StaticPartitionsDefinition or a subclass
-        is_static = self._partition_type is dg.StaticPartitionsDefinition or (
-            isinstance(self._partition_type, type) and issubclass(self._partition_type, dg.StaticPartitionsDefinition)
-        )
-
-        if not is_static:
-            msg = (
-                f"Partition definition type '{self._partition_type.__name__}' is not supported. "
-                "Kedro-Dagster currently only supports `StaticPartitionsDefinition`."
+        if not (isinstance(self._partition_type, type) and issubclass(self._partition_type, SUPPORTED_DEFINITIONS)):
+            name = getattr(self._partition_type, "__name__", str(self._partition_type))
+            raise ValueError(
+                f"Partition definition '{name}' is not supported. Supported kinds: `StaticPartitionsDefinition`, "
+                "`TimeWindowPartitionsDefinition` and its subclasses (such as `HourlyPartitionsDefinition`, "
+                "`DailyPartitionsDefinition`, `WeeklyPartitionsDefinition` and `MonthlyPartitionsDefinition`), "
+                "and `DynamicPartitionsDefinition`."
             )
-            raise NotImplementedError(msg)
 
     def _validate_partition_mapping_type(self, mapping_type: type, downstream_dataset_name: str) -> None:
         """Validate that only supported partition mappings are used.
@@ -269,26 +337,13 @@ class DagsterPartitionedDataset(PartitionedDataset):
         NotImplementedError
             If partition mapping type is not supported.
         """
-        # Allowed mapping types (StaticPartitionMapping and IdentityPartitionMapping)
-        allowed_types = (dg.StaticPartitionMapping, dg.IdentityPartitionMapping)
-
-        # Check if mapping_type is one of the allowed types or a subclass
-        is_allowed = mapping_type in allowed_types or (
-            isinstance(mapping_type, type) and any(issubclass(mapping_type, t) for t in allowed_types)
-        )
-
-        if not is_allowed:
-            msg = (
-                f"Partition mapping type '{mapping_type.__name__}' for downstream dataset "
-                f"'{downstream_dataset_name}' is not supported. "
-                "Kedro-Dagster currently only supports `StaticPartitionMapping` and `IdentityPartitionMapping`."
+        if not (isinstance(mapping_type, type) and issubclass(mapping_type, SUPPORTED_MAPPINGS)):
+            name = getattr(mapping_type, "__name__", str(mapping_type))
+            raise ValueError(
+                f"Partition mapping type '{name}' for downstream dataset '{downstream_dataset_name}' is not "
+                "supported. Supported mappings: `IdentityPartitionMapping`, `StaticPartitionMapping` and "
+                "`TimeWindowPartitionMapping`."
             )
-            raise NotImplementedError(msg)
-
-    def _invalidate_caches(self) -> None:
-        """Invalidate both the parent partition cache and the Dagster partition cache."""
-        super()._invalidate_caches()
-        self._partition_cache.clear()
 
     def _get_partitions_definition(self) -> dg.PartitionsDefinition:
         """Instantiate and return the Dagster partitions definition.
@@ -307,19 +362,6 @@ class DagsterPartitionedDataset(PartitionedDataset):
             ) from exc
 
         return partition_def
-
-    def _get_mapped_downstream_dataset_names(self) -> list[str]:
-        """Return downstream dataset names that have a partition mapping.
-
-        Returns
-        -------
-        list[str]
-            Mapped downstream dataset names.
-        """
-        if self._partition_mapping is None:
-            return []
-
-        return list(self._partition_mapping.keys())
 
     def _get_partition_mappings(self) -> dict[str, dg.PartitionMapping] | None:
         """Instantiate and return configured partition mappings, if any.
@@ -357,117 +399,75 @@ class DagsterPartitionedDataset(PartitionedDataset):
 
         return partition_mappings
 
-    # TODO: Cache?
-    def _list_available_partition_keys(self) -> list[str]:
-        """List available partition keys present on the filesystem.
+    @property
+    def allow_missing_partitions(self) -> bool:
+        """Whether a read of this dataset accepts partitions that are missing from storage."""
+        return self._allow_missing_partitions
 
-        Returns
-        -------
-        list[str]
-            Available partition keys.
-        """
-        available_partitions: list[str] = self._list_partitions()
-
-        partition_keys: list[str] = []
-        base_path = Path(self._normalized_path)
-        for partition in available_partitions:
-            try:
-                key = os.path.relpath(str(partition), start=str(base_path))
-            except Exception:
-                key = Path(partition).name
-
-            if self._filename_suffix and key.endswith(self._filename_suffix):
-                key = key[: -len(self._filename_suffix)]
-            partition_keys.append(key)
-
-        return partition_keys
-
-    @cachedmethod(cache=operator.attrgetter("_partition_cache"))
-    def _list_partitions(self) -> list[str]:
-        """List partition paths according to the partitions definition.
-
-        Returns
-        -------
-        list[str]
-            Full paths of discovered partitions.
-        """
-        partitions_def = self._get_partitions_definition()
-        partition_keys = partitions_def.get_partition_keys()
-
-        base_path = Path(self._normalized_path)
-        partitions: list[str] = []
-
-        for key in partition_keys:
-            # Check candidate paths: prefer key + filename_suffix if suffix is provided
-            candidates: list[Path] = []
-            if self._filename_suffix:
-                candidates.append(base_path / f"{key}{self._filename_suffix}")
-            candidates.append(base_path / key)
-
-            for candidate in candidates:
-                try:
-                    candidate_str = str(candidate)
-                    if self._filesystem.exists(candidate_str):
-                        partitions.append(candidate_str)
-                        break
-                except Exception:  # noqa: S112
-                    # Ignore errors for individual candidates and continue checking others
-                    continue
-
-        return partitions
-
-    def _get_filepath(self, partition: str) -> str:
-        """Compute the full filepath for a given partition key.
+    def load_partitions(self, keys: Iterable[str]) -> dict[str, Callable[[], Any]]:
+        """Return a loader for each requested partition, without listing the storage location.
 
         Parameters
         ----------
-        partition : str
-            Partition key.
-
-        Returns
-        -------
-        str
-            Full path to the partition.
-        """
-        partition_def = self._get_partitions_definition()
-        if partition_def is None:
-            raise ValueError("Partition definition could not be instantiated.")
-
-        if partition not in partition_def.get_partition_keys():
-            raise ValueError(f"Partition '{partition}' not found in partition definition.")
-
-        return str(Path(self._normalized_path) / partition)
-
-    def load(self) -> dict[str, Callable[[], Any]]:
-        """Load partitioned data lazily as callables per partition key.
+        keys : Iterable[str]
+            Partition keys to load.
 
         Returns
         -------
         dict[str, Callable[[], Any]]
-            Map of partition key to loader callable.
+            Map of partition key to the `load` method of the dataset of that partition.
         """
-        loaded_data = cast(dict[str, Callable[[], Any]], super().load())
+        return {key: self._partition_dataset(key).load for key in keys}
 
-        # Normalize keys to logical partition keys (e.g., "p1") instead of full paths.
-        base = Path(self._normalized_path)
-        normalized: dict[str, Callable[[], Any]] = {}
-        for raw_key, value in loaded_data.items():
-            key_str = str(raw_key)
-            # Only attempt to relativize if key looks like a path pointing under base
-            if os.path.isabs(key_str) or key_str.startswith(str(base)):
-                try:
-                    key_rel = os.path.relpath(key_str, start=str(base))
-                except Exception:
-                    key_rel = Path(key_str).name
-            else:
-                key_rel = key_str
+    def missing_partitions(self, keys: Iterable[str]) -> list[str]:
+        """Return the requested keys whose partition does not exist in storage.
 
-            if self._filename_suffix and key_rel.endswith(self._filename_suffix):
-                key_rel = key_rel[: -len(self._filename_suffix)]
+        Parameters
+        ----------
+        keys : Iterable[str]
+            Partition keys to check, with one existence check each.
 
-            normalized[key_rel] = value
+        Returns
+        -------
+        list[str]
+            Missing keys, in the order given.
+        """
+        return [key for key in keys if not self._filesystem.exists(self._partition_to_path(key))]
 
-        return normalized
+    def save_partitions(self, data: dict[str, Any]) -> None:
+        """Write each partition at its own path, leaving every other partition in place.
+
+        Unlike `save`, this never removes the storage location, also when
+        `overwrite` is true, so that a run that writes some keys keeps the others.
+
+        Parameters
+        ----------
+        data : dict[str, Any]
+            Map of partition key to data, or to a callable that returns the data when
+            `save_lazily` is true.
+        """
+        for key, partition_data in sorted(data.items()):
+            if callable(partition_data) and self._save_lazily:
+                partition_data = partition_data()  # noqa: PLW2901
+            self._partition_dataset(key).save(partition_data)
+        self._invalidate_caches()
+
+    def _partition_dataset(self, key: str) -> Any:
+        """Build the underlying dataset of one partition.
+
+        Parameters
+        ----------
+        key : str
+            Partition key, stored at `path` joined with the key and `filename_suffix`.
+
+        Returns
+        -------
+        AbstractDataset
+            The dataset configured under `dataset`, pointing at that partition.
+        """
+        kwargs = deepcopy(self._dataset_config)
+        kwargs[self._filepath_arg] = self._join_protocol(self._partition_to_path(key))
+        return self._dataset_type(**kwargs)
 
     def save(self, data: dict[str, Any]) -> None:
         """Save partitioned data.
@@ -477,15 +477,17 @@ class DagsterPartitionedDataset(PartitionedDataset):
         data : dict[str, Any]
             Map of partition key to data.
         """
-        partitions_def = self._get_partitions_definition()
-        partition_keys = partitions_def.get_partition_keys()
         if not isinstance(data, dict):
             raise TypeError(f"Expected data to be a dict mapping partition keys to data, but got: {type(data)}")
-        elif all(key not in partition_keys for key in data):
-            raise ValueError(
-                "No matching partitions found to save the provided data. Partition keys: "
-                f"{list(data.keys())}. Expected keys: {partition_keys}"
-            )
+
+        partitions_def = self._get_partitions_definition()
+        if not isinstance(partitions_def, dg.DynamicPartitionsDefinition):
+            invalid_keys = [key for key in data if not partitions_def.has_partition_key(key)]
+            if invalid_keys:
+                raise ValueError(
+                    f"Partition keys {invalid_keys} are not valid keys of the partition definition "
+                    f"'{type(partitions_def).__name__}'."
+                )
 
         super().save(data)
 
@@ -506,6 +508,7 @@ class DagsterPartitionedDataset(PartitionedDataset):
         partitioned_dataset_description = partitioned_dataset_description | {
             "partition_type": self._partition_type.__name__,
             "partition_config": clean_partition_config,
+            "allow_missing_partitions": self._allow_missing_partitions,
         }
 
         if self._partition_mapping is not None:
@@ -554,7 +557,3 @@ class DagsterPartitionedDataset(PartitionedDataset):
                 object_description_repr["partition_mapping"] = mapping_repr
 
         return self._pretty_repr(object_description_repr)  # type: ignore[no-any-return]
-
-    def _exists(self) -> bool:
-        """Return True when at least one partition exists."""
-        return bool(self._list_partitions())

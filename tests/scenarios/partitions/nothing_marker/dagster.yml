@@ -1,0 +1,7 @@
+jobs:
+  publish_sales:
+    pipeline:
+      pipeline_name: sales
+  export_archive:
+    pipeline:
+      pipeline_name: export

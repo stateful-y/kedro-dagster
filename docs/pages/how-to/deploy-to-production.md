@@ -56,6 +56,8 @@ The executor determines where and how your pipeline steps run. Pick based on you
 
 See the [executor configuration how-to](configure-executors.md) for YAML examples of each executor.
 
+An executor whose steps run on other hosts or containers (`docker_executor`, `k8s_job_executor`, the Celery executors, or `dask_executor` with a remote scheduler) needs `memory_storage.base_path` in `dagster.yml`, set to storage that every step can reach. See [Memory storage](../reference/configuration.md#memory-storage).
+
 ## 3. Build a deployable code location
 
 Dagster deploys projects as code locations. The generated `definitions.py` in your Kedro source directory is the entry point.

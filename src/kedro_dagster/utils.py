@@ -318,28 +318,31 @@ def get_match_pattern_from_catalog_resolver(config_resolver: "CatalogConfigResol
 
 
 def get_partition_mapping(
-    partition_mappings: dict[str, dg.PartitionMapping],
-    upstream_asset_name: str,
+    partition_mappings: dict[str, dg.PartitionMapping] | None,
     downstream_dataset_names: list[str],
     config_resolver: "CatalogConfigResolver",
 ) -> dg.PartitionMapping | None:
-    """Get the appropriate partition mapping for an asset based on its downstream datasets.
+    """Return the mapping that an upstream dataset declares for a read by a downstream dataset.
+
+    Each downstream dataset name is looked up as written, in its Dagster form (dots replaced
+    by `__`), and through the catalog pattern it matches. The first name that has a mapping
+    gives the result.
 
     Parameters
     ----------
-    partition_mappings : dict[str, PartitionMapping]
-        Dictionary of partition mappings.
-    upstream_asset_name : str
-        Name of the upstream asset.
+    partition_mappings : dict[str, PartitionMapping] or None
+        Mappings of the upstream dataset, keyed by downstream dataset name or pattern, or
+        `None` when it declares none.
     downstream_dataset_names : list[str]
-        List of downstream dataset names.
+        Names of the datasets that the reading node writes.
     config_resolver : CatalogConfigResolver
         Catalog config resolver to match patterns.
 
     Returns
     -------
     PartitionMapping or None
-        Partition mapping or ``None`` if not found.
+        Declared mapping, or `None` when the upstream dataset declares none for these
+        datasets. The caller then applies the default mapping.
 
     See Also
     --------
@@ -348,63 +351,18 @@ def get_partition_mapping(
     `kedro_dagster.datasets.partitioned_dataset.DagsterPartitionedDataset` :
         Defines partition mappings consumed here.
     """
-    mapped_downstream_asset_names = partition_mappings.keys()
-    if downstream_dataset_names:
-        mapped_downstream_dataset_name = None
-        for downstream_dataset_name in downstream_dataset_names:
-            downstream_asset_name = format_dataset_name(downstream_dataset_name)
-            if downstream_asset_name in mapped_downstream_asset_names:
-                mapped_downstream_dataset_name = downstream_dataset_name
-                break
-            else:
-                match_pattern = get_match_pattern_from_catalog_resolver(config_resolver, downstream_dataset_name)
-                if match_pattern is not None:
-                    mapped_downstream_dataset_name = match_pattern
-                    break
-
-        if mapped_downstream_dataset_name is not None:
-            if mapped_downstream_dataset_name in partition_mappings:
-                return partition_mappings[mapped_downstream_dataset_name]
-            else:
-                LOGGER.warning(
-                    f"Downstream dataset `{mapped_downstream_dataset_name}` of `{upstream_asset_name}` "
-                    "is not found in the partition mappings. "
-                    "The default partition mapping (i.e., `AllPartitionMapping`) will be used."
-                )
-        else:
-            LOGGER.warning(
-                f"None of the downstream datasets `{downstream_dataset_names}` of `{upstream_asset_name}` "
-                "is found in the partition mappings. "
-                "The default partition mapping (i.e., `AllPartitionMapping`) will be used."
-            )
-
+    if not partition_mappings:
+        return None
+    for downstream_dataset_name in downstream_dataset_names:
+        candidates = (
+            downstream_dataset_name,
+            format_dataset_name(downstream_dataset_name),
+            get_match_pattern_from_catalog_resolver(config_resolver, downstream_dataset_name),
+        )
+        for candidate in candidates:
+            if candidate is not None and candidate in partition_mappings:
+                return partition_mappings[candidate]
     return None
-
-
-def format_partition_key(partition_key: Any) -> str:
-    """Format a partition key into a Dagster-safe suffix (``^[A-Za-z0-9_]+$``).
-
-    Parameters
-    ----------
-    partition_key : Any
-        Partition key to serialize.
-
-    Returns
-    -------
-    str
-        Serialized partition key.
-
-    See Also
-    --------
-    `kedro_dagster.utils.format_dataset_name` :
-        Formats dataset names under the same naming convention.
-    """
-    dagster_partition_key = re.sub(r"[^A-Za-z0-9_]", "_", partition_key)
-    dagster_partition_key = dagster_partition_key.strip("_")
-
-    if not dagster_partition_key:
-        raise ValueError(f"Partition key `{partition_key}` cannot be formatted into a valid Dagster key.")
-    return dagster_partition_key
 
 
 def format_dataset_name(name: str) -> str:
@@ -840,3 +798,62 @@ def get_mlflow_run_url(mlflow_config: "BaseModel") -> str:
         return f"{base}/#/experiments/{exp_id}/runs/{run_id}"
 
     raise ValueError(f"Unsupported MLflow tracking URI: {tracking_uri}")
+
+
+def get_mlflow_run_metadata(mlflow_config: "BaseModel | None") -> dict[str, str] | None:
+    """Return the metadata of the active MLflow run, to attach to Dagster events.
+
+    Parameters
+    ----------
+    mlflow_config : BaseModel or None
+        kedro-mlflow configuration of the Kedro context, `None` when MLflow is not configured.
+
+    Returns
+    -------
+    dict[str, str] or None
+        Experiment id, run id, tracking URI and run URL of the active run, or `None` when
+        MLflow is not configured or no run is active.
+
+    See Also
+    --------
+    `kedro_dagster.utils.get_mlflow_run_url` :
+        Builds the run URL.
+    """
+    if mlflow_config is None:
+        return None
+    try:
+        import mlflow
+    except ImportError:
+        return None
+
+    run = mlflow.active_run()
+    if run is None:
+        return None
+    return {
+        "mlflow_experiment_id": run.info.experiment_id,
+        "mlflow_run_id": run.info.run_id,
+        "mlflow_tracking_uri": mlflow.get_tracking_uri(),
+        "mlflow_run_url": get_mlflow_run_url(mlflow_config),
+    }
+
+
+def _get_op_outputs(res: Any) -> dict[str, Any]:
+    """Map output names to the output handles returned by an op invocation in a graph.
+
+    Parameters
+    ----------
+    res : Any
+        Value returned by the op invocation: ``None`` for an op without
+        outputs, one output handle, or a tuple of output handles.
+
+    Returns
+    -------
+    dict[str, Any]
+        Output handles keyed by output name.
+    """
+    if res is None:
+        return {}
+    if hasattr(res, "output_name"):
+        # Single output
+        return {res.output_name: res}
+    return {out_handle.output_name: out_handle for out_handle in res}
