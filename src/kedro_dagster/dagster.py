@@ -224,6 +224,7 @@ _OFFSETS_BY_SCHEDULE_TYPE: dict[str | None, tuple[str, ...]] = {
 
 
 def _quote_fields(fields: "tuple[str, ...] | list[str]") -> str:
+    """Join field names in backticks, separated by commas."""
     return ", ".join(f"`{field}`" for field in fields)
 
 

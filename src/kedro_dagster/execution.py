@@ -380,6 +380,7 @@ def _tag_run_params(tags: Mapping[str, str]) -> dict[str, str | None]:
 
 
 def _describe_keys(keys: Iterable[dg.AssetKey]) -> str:
+    """Join asset keys as quoted strings, in sorted order."""
     return ", ".join(repr(key.to_user_string()) for key in sorted(keys, key=lambda key: key.to_user_string()))
 
 
@@ -398,6 +399,7 @@ def _partial_selection_message(kedro_runs: KedroRuns, selected: set[dg.AssetKey]
 
 
 def _group_label(partitions_def: dg.PartitionsDefinition | None) -> str:
+    """Return the label of a partition group: its definition, or `no partition key`."""
     return describe_partitions_definition(partitions_def) if partitions_def is not None else "no partition key"
 
 

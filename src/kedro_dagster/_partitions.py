@@ -142,20 +142,24 @@ class _CatalogView:
         self._datasets: dict[str, Any] = {}
 
     def dataset(self, name: str) -> Any | None:
+        """Return the dataset object of a catalog entry, loaded once and kept."""
         if name not in self._datasets:
             self._datasets[name] = get_dataset_from_catalog(self._catalog, name)
         return self._datasets[name]
 
     def partitions_def(self, name: str) -> dg.PartitionsDefinition | None:
+        """Return the partition definition of a dataset, or `None` when it is not partitioned."""
         dataset = self.dataset(name)
         if isinstance(dataset, DagsterPartitionedDataset):
             return dataset._get_partitions_definition()
         return None
 
     def is_nothing(self, name: str) -> bool:
+        """Whether the dataset is a `DagsterNothingDataset`."""
         return isinstance(self.dataset(name), DagsterNothingDataset)
 
     def is_tracking(self, name: str) -> bool:
+        """Whether the dataset is a kedro-mlflow tracking dataset that can only be read in the run that wrote it."""
         return is_tracking_dataset(self.dataset(name))
 
     def links_nodes(self, name: str) -> bool:
@@ -166,6 +170,7 @@ class _CatalogView:
         return dataset is None or isinstance(dataset, MemoryDataset) or self.is_tracking(name)
 
     def is_run_scoped(self, name: str) -> bool:
+        """Whether each run writes its own copy of the dataset: a tracking dataset or an entry with `metadata.run_scoped: true`."""
         if self.is_tracking(name):
             return True
         metadata = getattr(self.dataset(name), "metadata", None) or {}
@@ -179,20 +184,24 @@ class _DisjointSets:
         self._parent = {name: name for name in names}
 
     def find(self, name: str) -> str:
+        """Return the representative of the set that holds a name, shortening the path on the way."""
         while self._parent[name] != name:
             self._parent[name] = self._parent[self._parent[name]]
             name = self._parent[name]
         return name
 
     def union(self, first: str, second: str) -> None:
+        """Merge the sets that hold two names."""
         self._parent[self.find(first)] = self.find(second)
 
 
 def _quote(names: Iterable[str]) -> str:
+    """Join names in single quotes, separated by commas."""
     return ", ".join(f"'{name}'" for name in names)
 
 
 def _describe_datasets(datasets: Iterable[str], view: _CatalogView) -> str:
+    """Join dataset names, each followed by its partition definition."""
     return ", ".join(f"'{name}' ({describe_partitions_definition(view.partitions_def(name))})" for name in datasets)
 
 
@@ -415,6 +424,7 @@ def _current_time() -> datetime:
 
 @contextmanager
 def _loading_context(current_time: datetime, instance: DynamicPartitionsStore | None) -> Generator[None]:
+    """Set the time and the dynamic partitions store that Dagster reads partition keys with, on Dagster 1.11 and later."""
     if partition_loading_context is None:  # pragma: no cover, Dagster 1.10
         yield
         return
@@ -425,6 +435,7 @@ def _loading_context(current_time: datetime, instance: DynamicPartitionsStore | 
 def _last_partition_window(
     partitions_def: dg.TimeWindowPartitionsDefinition, current_time: datetime
 ) -> dg.TimeWindow | None:
+    """Return the last complete window of a time-window definition at the given time, or `None`."""
     if partition_loading_context is None:  # pragma: no cover, Dagster 1.10
         return partitions_def.get_last_partition_window(current_time)  # ty: ignore[too-many-positional-arguments]
     return partitions_def.get_last_partition_window()
@@ -436,6 +447,7 @@ def _has_partition_key(
     current_time: datetime,
     instance: DynamicPartitionsStore | None,
 ) -> bool:
+    """Whether a definition holds a key at the given time, with the keys of a dynamic definition read from the instance."""
     if partition_loading_context is None:  # pragma: no cover, Dagster 1.10
         return partitions_def.has_partition_key(
             key,
@@ -507,6 +519,7 @@ def _time_window_keys(
     key: str,
     last_window: dg.TimeWindow | None,
 ) -> tuple[list[str], list[str]]:
+    """Return the upstream keys that one downstream key reads: those that exist at the given time, then those that do not exist yet."""
     window = downstream_def.time_window_for_partition_key(key)
     start = _shift(downstream_def, window.start, mapping.start_offset).timestamp()
     end = _shift(downstream_def, window.end, mapping.end_offset).timestamp()
@@ -778,10 +791,12 @@ def describe_partition_mapping(mapping: dg.PartitionMapping) -> str:
 
 
 def _is_time_window(partitions_def: dg.PartitionsDefinition) -> bool:
+    """Whether a partition definition is a time-window definition."""
     return isinstance(partitions_def, dg.TimeWindowPartitionsDefinition)
 
 
 def _definition_kind(partitions_def: dg.PartitionsDefinition) -> str:
+    """Return the kind of a partition definition: time-window, dynamic or static."""
     if _is_time_window(partitions_def):
         return "time-window"
     if isinstance(partitions_def, dg.DynamicPartitionsDefinition):
@@ -799,6 +814,7 @@ def _strongly_connected(nodes: list[str], edges: dict[str, set[str]]) -> list[li
     order = {name: position for position, name in enumerate(nodes)}
 
     def visit(start: str) -> None:
+        """Walk the graph from one node without recursion, and record each component it closes."""
         work = [(start, iter(sorted(edges.get(start, ()), key=order.__getitem__)))]
         index[start] = low[start] = len(index)
         stack.append(start)
@@ -880,9 +896,11 @@ class _PlanBuilder:
         self.read = {dataset for node in self.nodes.values() for dataset in node.inputs}
 
     def _writes_partitioned(self, name: str) -> list[str]:
+        """Return the partitioned datasets that a node writes."""
         return [dataset for dataset in self.nodes[name].outputs if self.view.partitions_def(dataset) is not None]
 
     def _is_persisted(self, dataset_name: str) -> bool:
+        """Whether a dataset is stored outside the run, so that it is an asset and does not link its writer to its readers."""
         if _is_param_name(dataset_name):
             return False
         # A tracking dataset that no node reads links nothing: it is an asset output, so that
@@ -974,6 +992,10 @@ class _PlanBuilder:
         return maxima
 
     def job_partitions(self) -> dict[str, dg.PartitionsDefinition | None]:
+        """Return the partition definition of each declared job, or `None` for a job with no key.
+
+        Raises an error when a job holds part of a linked set, or nodes of several groups.
+        """
         groups = self.grouping.groups
         result: dict[str, dg.PartitionsDefinition | None] = {}
         for job_name, job_pipeline in self.jobs.items():
@@ -1000,6 +1022,7 @@ class _PlanBuilder:
     def _spanning_job_message(
         self, job_name: str, names: list[str], job_groups: list[dg.PartitionsDefinition | None]
     ) -> str:
+        """Return the error of a job that holds nodes of several groups, with the nodes of each group."""
         rows = []
         for partitions_def in job_groups:
             members = [name for name in names if self.grouping.groups[name] == partitions_def]
@@ -1024,6 +1047,10 @@ class _PlanBuilder:
         )
 
     def assets(self) -> tuple[AssetPlan, ...]:
+        """Return one asset plan per linked set, with the sets whose assets depend on each other merged into one plan.
+
+        Raises an error when merged sets run with different partition keys.
+        """
         sets = [linked_set for linked_set in self.grouping.linked_sets if linked_set & self.translated]
         set_ids = {name: position for position, linked_set in enumerate(sets) for name in linked_set}
         labels = [str(position) for position in range(len(sets))]
@@ -1065,6 +1092,7 @@ class _PlanBuilder:
         return tuple(plans)
 
     def _graph_name(self, nodes: frozenset[str]) -> str:
+        """Return the name of the graph of a set, after its first node, and check that no node has that name."""
         written = {dataset for name in nodes for dataset in self.nodes[name].outputs}
         roots = [name for name in nodes if not any(dataset in written for dataset in self.nodes[name].inputs)]
         first = min(roots or nodes)
@@ -1078,6 +1106,10 @@ class _PlanBuilder:
         return graph_name
 
     def mappings(self, assets: tuple[AssetPlan, ...]) -> dict[tuple[str, str], dg.PartitionMapping]:
+        """Return the partition mapping of each read of a partitioned dataset by a node of a keyed asset.
+
+        Raises an error when two nodes of one asset read one dataset with different mappings.
+        """
         table: dict[tuple[str, str], dg.PartitionMapping] = {}
         for asset in assets:
             if asset.partitions_def is None:
@@ -1106,6 +1138,7 @@ class _PlanBuilder:
         return table
 
     def _read_context(self, name: str, dataset: str, partitions_def: dg.PartitionsDefinition) -> str:
+        """Return the start of the error messages about a read: the node, its definition, the datasets it writes and the dataset it reads."""
         written = self._writes_partitioned(name)
         writes = f" and writes {_quote(written)}" if written else ""
         return (
@@ -1120,6 +1153,7 @@ class _PlanBuilder:
         partitions_def: dg.PartitionsDefinition,
         upstream_def: dg.PartitionsDefinition,
     ) -> dg.PartitionMapping:
+        """Return the mapping of a read: the declared one, else the default one, and check that it fits the two definitions."""
         written = self._writes_partitioned(name)
         context = self._read_context(name, dataset, partitions_def)
         upstream = self.view.dataset(dataset)
@@ -1157,6 +1191,7 @@ class _PlanBuilder:
         partitions_def: dg.PartitionsDefinition,
         upstream_def: dg.PartitionsDefinition,
     ) -> str:
+        """Return the error of a read that no default mapping covers, with the fix that applies to the node."""
         written = self._writes_partitioned(name)
         if not written:
             return (
@@ -1186,6 +1221,7 @@ class _PlanBuilder:
         upstream_def: dg.PartitionsDefinition,
         upstream: DagsterPartitionedDataset,
     ) -> None:
+        """Raise an error when a mapping does not fit the two definitions or the keys it maps."""
         described = describe_partition_mapping(mapping)
         if isinstance(mapping, dg.TimeWindowPartitionMapping):
             if not (_is_time_window(partitions_def) and _is_time_window(upstream_def)):
@@ -1249,6 +1285,7 @@ class _PlanBuilder:
                     )
 
     def tracking_sets(self) -> tuple[frozenset[str], ...]:
+        """Return the linked sets that a kedro-mlflow tracking dataset links, in the order of their first node."""
         sets = {
             self.grouping.linked_set(self.writer[dataset])
             for dataset in sorted(self.read)
@@ -1257,6 +1294,7 @@ class _PlanBuilder:
         return tuple(sorted(sets, key=lambda linked_set: self.order.index(min(linked_set, key=self.order.index))))
 
     def dataset_assets(self, assets: tuple[AssetPlan, ...]) -> dict[str, AssetPlan]:
+        """Return the asset plan that writes each persisted dataset."""
         result: dict[str, AssetPlan] = {}
         for asset in assets:
             for name in asset.nodes:

@@ -653,6 +653,7 @@ class NodeTranslator:
         graph_outputs = [dataset for node in nodes for dataset in node.outputs if dataset in plan.persisted]
 
         def parents(node: "Node") -> set[dg.AssetKey]:
+            """Return the keys of the persisted datasets that a node reads, directly or through datasets of the set."""
             keys: set[dg.AssetKey] = set()
             for dataset in node.inputs:
                 if dataset in plan.persisted:
@@ -662,6 +663,7 @@ class NodeTranslator:
             return keys
 
         def compose(**inputs: Any) -> dict[str, Any]:
+            """Call the op of each node in order, and map the persisted outputs to the outputs of the graph."""
             handles = dict(inputs)
             for node in nodes:
                 op = self._named_ops[format_node_name(node.name)]

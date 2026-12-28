@@ -180,6 +180,7 @@ def _get_dataset_preview_metadata(dataset: "AbstractDataset") -> dict[str, dg.Me
 
 
 def _describe_keys(keys: list[str]) -> str:
+    """Join partition keys in single quotes, or return `no key` when there are none."""
     return ", ".join(f"'{key}'" for key in keys) if keys else "no key"
 
 
@@ -260,6 +261,7 @@ class _DatasetAccess:
         return list(group_def.get_partition_keys_in_range(key_range))
 
     def load(self, context: dg.InputContext, node: "Node | None") -> Any:
+        """Load the partitions that the run's keys need, or every stored partition in a run with no key."""
         dataset, upstream_def = self.dataset, self.partitions_def
         keys = self.run_keys(context, node)
         group_def = self.groups.get(node.name) if node is not None else None
@@ -298,6 +300,7 @@ class _DatasetAccess:
         return dataset.load_partitions([key for key in selection.expected if key not in missing])
 
     def save(self, context: dg.OutputContext, node: "Node | None", obj: Any) -> None:
+        """Save the partitions that the node returned, and check that they are the keys of the run."""
         keys = self.run_keys(context, node)
         written: list[str] = []
         if isinstance(self.dataset, DagsterPartitionedDataset):
@@ -418,6 +421,7 @@ class KedroMemoryIOManager(dg.IOManager):
         self._root = root.rstrip("/")
 
     def _path(self, identifier: Sequence[str]) -> str:
+        """Return the path of the pickle file of a value, from the identifier of its output."""
         return "/".join([self._root, *identifier]) + ".pickle"
 
     def _display(self, path: str) -> str:
@@ -499,6 +503,7 @@ def kedro_memory_io_manager(
 
     # Dagster shows the name of this function as the type of the resource.
     def kedro_memory_io_manager(init_context: dg.InitResourceContext) -> KedroMemoryIOManager:
+        """Create the IO manager, under the instance storage folder when no base path is set."""
         path = base_path
         if path is None:
             if init_context.instance is None:
