@@ -293,7 +293,7 @@ The collector `concatenate_preprocessed_companies_partitions_node` runs in the `
 To process every key in `local`, open the job `local__price_predictor_companies_partitions_test1` in the Dagster UI, go to its **Partitions** tab, and launch a backfill of all keys. Each key runs in its own run. From the command line, run the job once per key:
 
 ```bash
-export DAGSTER_HOME="$HOME/dagster_home"
+mkdir -p "$HOME/dagster_home" && export DAGSTER_HOME="$HOME/dagster_home"
 for key in 10.csv 20.csv 30.csv; do
   uv run dagster job execute -m kedro_dagster_example.definitions \
     -j local__price_predictor_companies_partitions_test1 \
