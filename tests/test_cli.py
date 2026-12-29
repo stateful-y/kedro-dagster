@@ -194,7 +194,7 @@ class TestCliDev:
         monkeypatch.chdir(cwd)
 
         runner = CliRunner()
-        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call")
+        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=0)
 
         result = runner.invoke(cli_dagster, ["dev"])
 
@@ -212,7 +212,7 @@ class TestCliDev:
         bootstrap_project(project_path)
 
         runner = CliRunner()
-        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call")
+        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=0)
         if DAGSTER_VERSION >= (1, 10, 6):
             result = runner.invoke(
                 cli_dagster,
@@ -285,7 +285,7 @@ class TestCliDev:
         monkeypatch.chdir(project_path)
 
         runner = CliRunner()
-        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call")
+        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=0)
 
         result = runner.invoke(
             cli_dagster,
@@ -425,7 +425,7 @@ class TestCliVersionGating:
             cli_mod = importlib.import_module("kedro_dagster.cli")
             importlib.reload(cli_mod)
 
-            sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call")
+            sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=0)
             runner = CliRunner()
 
             result = runner.invoke(
@@ -494,7 +494,7 @@ class TestCliVersionGating:
             cli_mod = importlib.import_module("kedro_dagster.cli")
             importlib.reload(cli_mod)
 
-            sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call")
+            sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=0)
             runner = CliRunner()
 
             result = runner.invoke(
@@ -544,7 +544,7 @@ class TestCliListDefs:
         init_result = runner.invoke(cli_init, ["-e", kedro_project_spaceflights_quickstart_base.env])
         assert init_result.exit_code == 0
 
-        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call")
+        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=0)
 
         result = runner.invoke(
             cli_dagster,
@@ -557,6 +557,16 @@ class TestCliListDefs:
         kwargs = sp_call.call_args[1]
         assert kwargs["cwd"] == str(project_path)
         assert kwargs["env"]["KEDRO_ENV"] == kedro_project_spaceflights_quickstart_base.env
+
+    @pytest.mark.skipif(utils.DAGSTER_VERSION < (1, 11, 0), reason="dg list defs commands require dagster>=1.11.0")
+    def test_exits_with_the_code_of_dg(self, kedro_project_spaceflights_quickstart_base, monkeypatch, mocker):
+        """A failing 'dg list defs' makes the wrapper exit with the same code."""
+        monkeypatch.chdir(kedro_project_spaceflights_quickstart_base.project_path)
+        mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=1)
+
+        result = CliRunner().invoke(cli_dagster, ["list", "defs", "-e", kedro_project_spaceflights_quickstart_base.env])
+
+        assert result.exit_code == 1
 
     @pytest.mark.skipif(utils.DAGSTER_VERSION < (1, 11, 0), reason="dg list defs commands require dagster>=1.11.0")
     def test_real_subprocess_returns_definitions(self, kedro_project_exec_filebacked_base, monkeypatch, tmp_path):
