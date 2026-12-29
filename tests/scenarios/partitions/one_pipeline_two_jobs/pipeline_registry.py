@@ -13,10 +13,8 @@ def summarize(clean_sales):
 
 
 def register_pipelines():
-    pipeline = Pipeline(
-        [
-            node(clean, "raw_sales", "clean_sales", name="clean"),
-            node(summarize, "clean_sales", "sales_summary", name="summarize"),
-        ]
-    )
+    pipeline = Pipeline([
+        node(clean, "raw_sales", "clean_sales", name="clean"),
+        node(summarize, "clean_sales", "sales_summary", name="summarize"),
+    ])
     return {"sales": pipeline, "__default__": pipeline}
