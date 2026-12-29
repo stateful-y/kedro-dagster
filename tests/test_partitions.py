@@ -705,6 +705,7 @@ class TestPlanPartitions:
         for text in ("'clean'", "'raw'", "IdentityPartitionMapping", "two definitions of the same kind"):
             assert text in message
 
+    @pytest.mark.filterwarnings("ignore::dagster.BetaWarning")
     def test_time_window_mapping_that_allows_nonexistent_partitions(self):
         mapping = {**OFFSET, "allow_nonexistent_upstream_partitions": True}
         message = _plan_error(

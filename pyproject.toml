@@ -313,6 +313,8 @@ filterwarnings = [
     "ignore:Your project does not contain any pipelines with nodes:UserWarning:kedro.framework.cli.starters",
     # Ignore dagster-mlflow BetaWarning
     "ignore:Function `_create_mlflow_run_hook` is currently in beta:dagster.BetaWarning:dagster_mlflow.hooks",
+    # build_schedule_from_partitioned_job calls this deprecated method itself (Dagster 1.13)
+    "ignore:Function `JobDefinition.run_request_for_partition` is deprecated:DeprecationWarning",
 ]
 
 [tool.coverage.paths]

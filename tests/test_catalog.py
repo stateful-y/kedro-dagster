@@ -1080,7 +1080,7 @@ class TestOpsThatAreNotKedroNodes:
         manager, _ = _translate([node(_identity, "raw", "cleaned", name="clean")], datasets)
         received = []
 
-        source = dg.SourceAsset(self.CLEANED, partitions_def=self.DAILY_DEF, io_manager_key="cleaned_io_manager")
+        source = dg.AssetSpec(self.CLEANED, partitions_def=self.DAILY_DEF).with_io_manager_key("cleaned_io_manager")
 
         @dg.op
         def read_cleaned(cleaned):
