@@ -8,6 +8,7 @@ from pathlib import Path
 import dagster as dg
 import pandas as pd
 import pytest
+from fsspec.implementations.local import LocalFileSystem
 from kedro.io import AbstractDataset
 from kedro.io.catalog_config_resolver import CatalogConfigResolver
 from kedro.io.core import DatasetError
@@ -275,6 +276,27 @@ def _hourly_dataset(path: Path, **kwargs) -> DagsterPartitionedDataset:
     )
 
 
+class _ListingCacheFilesystem(LocalFileSystem):
+    """Local filesystem that answers from cached listings and clears one folder at a time, as remote filesystems do."""
+
+    def ls(self, path, detail=False, **kwargs):
+        path = self._strip_protocol(path)
+        if path not in self.dircache:
+            self.dircache[path] = super().ls(path, detail=True, **kwargs)
+        entries = self.dircache[path]
+        return entries if detail else [entry["name"] for entry in entries]
+
+    def exists(self, path, **kwargs):
+        try:
+            cached = self._ls_from_cache(self._strip_protocol(path))
+        except FileNotFoundError:
+            return False
+        return bool(cached) or super().exists(path, **kwargs)
+
+    def invalidate_cache(self, path=None):
+        self.dircache.pop(path, None)
+
+
 class TestPerKeyAccess:
     """Tasks 2.3 and 2.4: per-key loads, existence checks and writes."""
 
@@ -314,6 +336,34 @@ class TestPerKeyAccess:
         dataset.save_partitions({"2024-03-05-1300": lambda: pd.DataFrame({"x": [2]})})
         assert dataset.load_partitions(["2024-03-05-1300"])["2024-03-05-1300"]().to_dict("list") == {"x": [2]}
 
+    def test_save_partitions_stores_a_callable_when_save_lazily_is_false(self, tmp_path):
+        """A callable value is the data itself when `save_lazily` is false."""
+        dataset = DagsterPartitionedDataset(
+            path=str(tmp_path),
+            dataset={"type": "pickle.PickleDataset"},
+            partition={"type": "StaticPartitionsDefinition", "partition_keys": ["p1"]},
+            save_lazily=False,
+        )
+        dataset.save_partitions({"p1": _make_static_dataset})
+        assert dataset.load_partitions(["p1"])["p1"]() is _make_static_dataset
+
+    @pytest.mark.parametrize("key", ["p2", "2024/p2"], ids=["flat", "sub-folder"])
+    def test_missing_partitions_finds_a_partition_written_after_a_listing(self, tmp_path, monkeypatch, key):
+        """A partition that another process wrote is not reported as missing from a cached listing."""
+        dataset = _dataset(
+            {"type": "DynamicPartitionsDefinition", "name": "files"}, path=str(tmp_path), filename_suffix=".csv"
+        )
+        filesystem = _ListingCacheFilesystem(skip_instance_cache=True)
+        monkeypatch.setattr(DagsterPartitionedDataset, "_filesystem", filesystem)
+        written = tmp_path / f"{key}.csv"
+        written.parent.mkdir(exist_ok=True)
+        (written.parent / "p1.csv").write_text("x")
+        dataset.load()
+        written.write_text("x")
+        assert not filesystem.exists(written.as_posix())  # the cached listing does not hold it
+
+        assert dataset.missing_partitions([key, "p3"]) == ["p3"]
+
     def test_save_partitions_keeps_other_partitions_when_overwrite_is_true(self, tmp_path):
         """Writing a second key with `overwrite: true` leaves the first partition in place."""
         dataset = _hourly_dataset(tmp_path, overwrite=True)
@@ -329,7 +379,8 @@ class TestSaveWritesEveryKey:
     def test_valid_static_key_is_saved(self, tmp_path):
         dataset = _make_static_dataset(tmp_path)
         dataset.save({"p1": pd.DataFrame({"x": [1]})})
-        assert (tmp_path / "data" / "03_primary" / "intermediate" / "p1").is_file()
+        stored = pd.read_csv(tmp_path / "data" / "03_primary" / "intermediate" / "p1")
+        assert stored.to_dict("list") == {"x": [1]}
 
     def test_key_outside_a_static_definition_is_saved(self, tmp_path):
         dataset = _make_static_dataset(tmp_path)

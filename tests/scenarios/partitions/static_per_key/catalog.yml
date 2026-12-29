@@ -1,6 +1,7 @@
 raw_sales:
   type: kedro_dagster.DagsterPartitionedDataset
   path: data/01_raw/sales/
+  filename_suffix: .csv
   dataset:
     type: pandas.CSVDataset
   partition:
@@ -13,6 +14,7 @@ raw_sales:
 clean_sales:
   type: kedro_dagster.DagsterPartitionedDataset
   path: data/02_intermediate/sales/
+  filename_suffix: .csv
   dataset:
     type: pandas.CSVDataset
   partition:

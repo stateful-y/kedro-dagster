@@ -69,7 +69,7 @@ Each output of an asset has as parents only the inputs of its own node: the pers
 
 An asset run follows the partition rules of a job run (see [How to Use Dagster Partitions](../how-to/use-partitions.md)), and every Kedro hook fires in it: the pipeline hooks from the executor, the node hooks in each op, and the dataset hooks in the IO managers. A selection that holds assets of more than one group, for example keyed assets and assets with no key, cannot run as one run. Launch it as one asset backfill, which Dagster splits into runs in dependency order. When the assets at the root of the selection have different partition definitions, launch one backfill per group.
 
-By default, only the pipelines that a job of `dagster.yml` refers to are translated. `KedroProjectTranslator.to_dagster(translate_all=True)` translates every registered pipeline, so the datasets of pipelines with no declared job can be launched from the asset page. Their `written_by` entry reads `no declared job`.
+By default, only the pipelines that a job of `dagster.yml` refers to are translated. `KedroProjectTranslator.to_dagster(translate_all=True)` translates every registered pipeline, so the persisted datasets that nodes selected by no job write can be launched from the asset page. Their `written_by` entry reads `no declared job`. The raw inputs of these pipelines are asset specifications, which cannot be launched.
 
 See [`NodeTranslator`](../api/generated/kedro_dagster.nodes.NodeTranslator.md).
 
@@ -102,7 +102,7 @@ Dagster enforces that asset, op, and job names match `^[A-Za-z0-9_]+$`. Kedro-Da
 
 - **Datasets**: The dot `.` namespace separator is converted to double underscores `__`. Example: `my.dataset.name` becomes `my__dataset__name`. Internally, double underscores are reversed back to dots.
 - **Nodes**: Dots are replaced with double underscores. If the result still contains disallowed characters, the name is replaced with a stable hash placeholder (`unnamed_node_<md5>`).
-- **Graphs**: The asset of a linked set is a Dagster graph named after the first node of the set in topological order, then by name, with the suffix `_set`, for example `clean_set`. Each dot of a namespaced node name becomes `__`, so `eu.clean` gives `eu__clean_set`. A graph that has the Dagster name of a node fails to load, with an error that names the graph and the node to rename.
+- **Graphs**: The asset of a linked set is a Dagster graph named after the first node of the set in topological order, then by name, with the suffix `_set`, for example `clean_set`. Each dot of a namespaced node name becomes `__`, so `eu.clean` gives `eu__clean_set`. A graph that has the Dagster name of a node, or of a dataset that no translated node writes, fails to load, with an error that names the graph and the node or the dataset.
 - **Run configuration**: In a job run, the parameters of node `clean` are set at `ops.clean.config`. In an asset run, the node sits inside its graph, so the parameters of node `clean` of the graph `clean_set` are set at `ops.clean_set.ops.clean.config`.
 
 These rules are implemented in `src/kedro_dagster/utils.py` by `format_dataset_name`, `format_node_name`, and `unformat_asset_name`.

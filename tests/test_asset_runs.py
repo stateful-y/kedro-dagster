@@ -16,7 +16,7 @@ import pytest
 import yaml
 from kedro.framework.hooks import hook_impl
 
-from kedro_dagster import materialize
+from kedro_dagster import KedroRuns, materialize
 from kedro_dagster.utils import KEDRO_VERSION, get_asset_key_from_dataset_name
 
 from .scenarios.execution import hook_records, load_defs, mlflow_runs, write_defs
@@ -354,6 +354,58 @@ class TestMaterialize:
         assert before["node_names"] == ["ingest", "train"]
         assert before["dagster_run_id"] == result.run_id
         assert len(_pipeline_records(asset_project, "after_pipeline_run")) == 1
+
+    def test_call_without_a_selection_materializes_every_asset(self, asset_project, instance):
+        location = _location(asset_project)
+        assets = [asset for name, asset in location.named_assets.items() if name != "broken_set"]
+
+        result = materialize(assets, location.kedro_runs, resources=location.named_resources, instance=instance)
+
+        assert result.success
+        written = {
+            key.to_user_string() for asset in assets if isinstance(asset, dg.AssetsDefinition) for key in asset.keys
+        }
+        assert {key for key, _ in _materializations(result)} == written
+        (before,) = _pipeline_records(asset_project, "before_pipeline_run")
+        nodes = {
+            node.name
+            for name, asset in location.kedro_runs.assets.items()
+            if name != "broken_set"
+            for node in asset.nodes
+        }
+        assert set(before["node_names"]) == nodes
+        assert len(_pipeline_records(asset_project, "after_pipeline_run")) == 1
+
+    def test_selection_with_no_kedro_asset_fires_no_hook(self, asset_project, instance):
+        location = _location(asset_project)
+        (hand_written,) = sys.modules[asset_project.defs_file.stem].EXTRA_ASSETS
+
+        result = materialize(
+            [*location.named_assets.values(), hand_written],
+            location.kedro_runs,
+            resources=location.named_resources | {"io_manager": dg.fs_io_manager},
+            selection=[hand_written],
+            instance=instance,
+        )
+
+        assert result.success
+        assert _materializations(result) == [("hand_written", None)]
+        assert hook_records(asset_project) == []
+
+    def test_kedro_runs_without_the_data_of_the_code_location_is_refused(self, asset_project, instance):
+        location = _location(asset_project)
+
+        with pytest.raises(ValueError, match="has no `kedro_run`, `hook_manager` or `catalog`"):
+            materialize(
+                list(location.named_assets.values()),
+                KedroRuns(assets=location.kedro_runs.assets),
+                resources=location.named_resources,
+                selection=_keys(asset_project, "ingested"),
+                instance=instance,
+            )
+
+        assert instance.get_runs() == []
+        assert hook_records(asset_project) == []
 
     def test_node_hooks_fire_once_per_node(self, asset_project, instance):
         assert _kedro_materialize(asset_project, "ingested", "model", instance=instance).success

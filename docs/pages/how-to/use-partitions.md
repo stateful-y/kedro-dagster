@@ -62,9 +62,11 @@ from kedro_dagster import execute_in_process
 
 from my_project.definitions import dagster_code_location, defs
 
-job = defs.get_job_def("base__clean_sales")
+job = defs.get_job_def("local__clean_sales")
 execute_in_process(job, dagster_code_location.kedro_runs, partition_key="2024-01-02")
 ```
+
+The Dagster name of a job is its name in `dagster.yml` after the Kedro environment and two underscores. The generated `definitions.py` loads the environment `local`, so the job `clean_sales` is `local__clean_sales`. If your `definitions.py` passes another `env` to `KedroProjectTranslator`, use that environment in the examples of this page.
 
 A job whose group has a partition definition needs a key. A run launched without one fails before any node or Kedro hook runs, with a message that names the job and says a partition key is required.
 
@@ -73,7 +75,7 @@ A job whose group has a partition definition needs a key. A run launched without
 A backfill runs one job for several keys. In the Dagster UI, open the job's **Partitions** tab, select **Launch backfill**, and pick the keys or a range. From the command line, with the Dagster daemon running:
 
 ```bash
-dagster job backfill -f src/my_project/definitions.py -j base__clean_sales --partitions 2024-01-01,2024-01-02,2024-01-03
+dagster job backfill -f src/my_project/definitions.py -j local__clean_sales --partitions 2024-01-01,2024-01-02,2024-01-03
 ```
 
 A job backfill launches one run per key. When some runs fail, the backfill page lists them, and you can relaunch the failed keys alone.
@@ -95,6 +97,8 @@ The time zone of the schedule is the time zone of the definition. This weekly de
 ```yaml title="dagster.yml"
 --8<-- "tests/scenarios/partitions/weekly_schedule/dagster.yml"
 ```
+
+A job with a monthly definition takes `day_of_month`, from 1 to 28. The days 29, 30 and 31 are rejected: the schedule would not tick in the months that lack that day. Each tick requests only the period that just ended, so the skipped periods would never run.
 
 A job with a static definition takes a `cron_schedule`. Each tick requests one run per key:
 
@@ -210,7 +214,7 @@ A node that reads no partitioned dataset and writes one runs with no key. It wri
 
 ### Read every key from a job with no key
 
-A **collector** reads a partitioned dataset, writes no partitioned dataset and does not declare the partition key parameter. It runs with no key and receives every stored partition:
+A **collector** reads a partitioned dataset, writes no partitioned dataset and declares no partition parameter (`params:partition_key`, `params:partition_start` or `params:partition_end`). It runs with no key and receives every stored partition:
 
 ```yaml title="catalog.yml"
 --8<-- "tests/scenarios/partitions/collector/catalog.yml"
@@ -240,7 +244,7 @@ The parameter must exist in `parameters.yml`: it is the value the node receives 
 kedro run --params="partition_key=2024-01-02"
 ```
 
-A node that writes no partitioned dataset runs per key when it declares the parameter and reads a partitioned dataset. It reads the partition of the run's key:
+A node that writes no partitioned dataset runs per key when it declares a partition parameter and reads a partitioned dataset. It reads the partition of the run's key:
 
 ```python title="pipeline_registry.py"
 --8<-- "tests/scenarios/partitions/per_key_sink/pipeline_registry.py"
@@ -320,7 +324,7 @@ from kedro_dagster import execute_in_process
 
 from my_project.definitions import dagster_code_location, defs
 
-job = defs.get_job_def("base__load_sales")
+job = defs.get_job_def("local__load_sales")
 tags = {"dagster/asset_partition_range_start": "2024-03-01", "dagster/asset_partition_range_end": "2024-03-10"}
 execute_in_process(job, dagster_code_location.kedro_runs, tags=tags)
 ```
@@ -341,13 +345,13 @@ The message names each cause that applies. A run that executes part of a job, su
 | Reads and writes partitioned datasets | Job of the definition it writes | One key per run, by a backfill |
 | Linked to such a node by an in-memory dataset | Same job as that node | One key per run, by a backfill |
 | Reads no partitioned dataset, writes one | Job with no key | All keys at once, by one run |
-| Reads a partitioned dataset, writes none | Job with no key | No partitioned output |
-| Reads a partitioned dataset, writes none, declares the key parameter | Job of the definition it reads | No partitioned output |
+| Reads a partitioned dataset, writes none, declares no partition parameter | Job with no key | No partitioned output |
+| Reads a partitioned dataset, writes none, declares a partition parameter (key, start or end) | Job of the definition it reads | No partitioned output |
 
 - A job backfill runs one key per run. An asset backfill of nodes that carry the tag `kedro_dagster.range` runs several keys per run: see [Process a range of keys in one run](#process-a-range-of-keys-in-one-run).
 - A dataset that no declared job writes can still be launched from its asset page. The asset page names the job that writes the dataset, if one does.
-- Each run of a backfill loads the Kedro project once.
-- The runs of a backfill share the Kedro session id, so a versioned dataset gets the same save version in each of them. Partition files do not collide, because each run writes its own key.
+- Each run of a backfill loads the Kedro project and creates its own Kedro session, so the runs have different session ids. A versioned dataset that is not partitioned gets one save version per run. Partition files do not collide, because each run writes its own key.
+- The runs of a backfill share the backfill id, in the run tag `dagster/backfill`. Pipeline hooks receive it as `dagster_backfill_id` (see [Pipeline hook run_params](../reference/hooks.md#pipeline-hook-run_params)).
 - A backfill of a daily asset and a weekly asset that reads it, over less than a week, also launches the weekly run of that week. That run fails on the days that are missing.
 
 ## Outputs that belong to the run
@@ -363,6 +367,33 @@ A node that runs per key cannot write a persisted dataset that is not partitione
 ```
 
 The flag is a promise that each run writes its own copy, for example under a path or a table that includes the run. kedro-dagster does not check it. The kedro-mlflow datasets `MlflowModelTrackingDataset` and the metric datasets with no `run_id` are run-scoped without the flag: they write into the MLflow run of the Dagster run.
+
+## Read and write partitions in a hand-written asset
+
+A `@dg.asset` that you write in `definitions.py` can read or write a `DagsterPartitionedDataset` of the project. The data has the same form as for a node: a dictionary from partition key to a load function for an input, and from partition key to data for an output. Dagster selects the keys from the partition definition of your asset, except in the cases listed below:
+
+```python
+import dagster as dg
+
+daily = dg.DailyPartitionsDefinition(start_date="2024-01-01")
+
+
+@dg.asset(
+    partitions_def=daily,
+    ins={"clean_sales": dg.AssetIn(key=["local", "clean_sales"])},
+)
+def sales_count(context, clean_sales):
+    context.add_output_metadata({key: len(load()) for key, load in clean_sales.items()})
+```
+
+Add the asset to the `assets` of `dg.Definitions`. In the run of the key `2024-01-02`, `clean_sales` holds that key only. The checks are those of a node:
+
+- A read fails when a partition is missing, unless the catalog entry sets `allow_missing_partitions: true`.
+- To read other keys, set `partition_mapping` on the `AssetIn`. The `partition_mapping` of the catalog entry applies to Kedro nodes only.
+- An asset that writes the dataset sets `io_manager_key="local__clean_sales_io_manager"` and must return exactly the key of its run. It needs an asset key of its own, such as `["local", "sales_summary"]`: the key of the dataset, `["local", "clean_sales"]`, is already the key of a kedro-dagster asset, so `dg.Definitions` fails with `Duplicate asset key`. Dagster then shows no dependency between your asset and the nodes that read the dataset.
+- Every written key must be a key of the static or time-window definition of the dataset, whatever the definition of your asset. Otherwise the write fails and writes nothing.
+- An asset with no partition definition reads every stored partition, and writes every key it returns, under the rule above. An op that belongs to no asset also reads every stored partition, in a run with a key too.
+- When a node that runs with no key, a writer of all keys, writes the dataset, the asset of the dataset has no partitions. Dagster then selects no key, so your asset reads every stored partition, also in a run with a key, and no partition is reported as missing. Pick the entry of `context.partition_key` in the asset.
 
 ## Use a dynamic partition definition
 
@@ -397,6 +428,7 @@ kedro-dagster checks the groups and the mappings when it loads the project, befo
 | `Job '...' cannot run with one partition key` | The job holds nodes of several groups. The message lists each group with its nodes. | Split the job, for example with `node_names` or `tags`. |
 | `Job '...' holds '...' but not '...'` | The job holds part of the nodes linked by an in-memory dataset. | Add the missing nodes to the job, or persist the dataset that links them. |
 | `Node '...' writes datasets with different partition definitions` | A node writes two definitions. | Split the node. |
+| `Node '...' declares '...' and reads datasets with different partition definitions` | A node that declares a partition parameter and writes no partitioned dataset reads two definitions. | Split the node, or remove the partition parameter so that the node runs once with no key. |
 | `Nodes linked by datasets that are not persisted` | Nodes that must run in one run have different definitions. | Persist the linking datasets, or give the nodes one definition. |
 | `Node '...' is linked to nodes that run per key` | A linked node writes partitions but has no partitioned input to take its key from. | Persist the linking dataset, or give the node a partitioned input. |
 | `Node '...' runs per key (...) and writes '...', which is persisted and not partitioned` | Each run of a backfill would overwrite the output. | Partition the output, write it from a job with no key, or see [Outputs that belong to the run](#outputs-that-belong-to-the-run). |
@@ -405,9 +437,11 @@ kedro-dagster checks the groups and the mappings when it loads the project, befo
 | `Nodes '...' and '...' are built into one asset` | Two nodes of one asset read one dataset with different mappings. | Declare one mapping, or persist the dataset that links the nodes. |
 | `Node '...' declares 'params:...', a partition parameter, but` | The parameter is not in the Kedro parameters. | Add it to `parameters.yml`. |
 | `Node '...' declares 'params:...' and runs per key of` | The node declares the start or end parameter in a job whose definition has no time window. | Remove the parameter from the node's inputs, or use a time-window definition. |
-| `The asset of the nodes linked to '...' is a Dagster graph named` | The name of the asset of linked nodes is also the name of a node. | Rename the node. |
+| `The asset of the nodes linked to '...' is a Dagster graph named` | The name of the asset of linked nodes is also the name of a node, or of a dataset that no translated node writes. The message names it. | Rename the node or the dataset that the message names. |
 | `Node '...' carries the tag 'kedro_dagster.range'` | The node runs with no key, its definition has no time window, or it declares the key parameter. | Remove the tag, or read the window from the start and end parameters. |
 | `` `range_runs.nodes` names the node '...' `` | No registered pipeline holds the node, or the node does not carry the tag. | Use the full Kedro node name, add the tag, or remove the entry. |
+
+Loading also fails when a node of a translated pipeline uses a catalog entry that cannot be built, for example an entry with a misspelled argument. The error is the one of the entry, and it names the dataset: see [A catalog entry cannot be built](troubleshoot.md#a-catalog-entry-cannot-be-built).
 
 A node that declares a partition parameter but cannot run per key logs a warning, not an error: see [Run with no key](#run-with-no-key).
 

@@ -6,7 +6,7 @@ import dagster as dg
 import pytest
 from dagster import IdentityPartitionMapping
 from dagster._core.errors import DagsterInvalidInvocationError
-from kedro.io import DataCatalog
+from kedro.io import DataCatalog, DatasetError
 from pydantic import BaseModel, ValidationError
 
 from kedro_dagster.datasets import DagsterNothingDataset, DagsterPartitionedDataset
@@ -24,6 +24,7 @@ from kedro_dagster.utils import (
     get_filter_params_dict,
     get_match_pattern_from_catalog_resolver,
     get_mlflow_resource_from_config,
+    get_mlflow_run_metadata,
     get_mlflow_run_url,
     get_partition_mapping,
     is_mlflow_enabled,
@@ -342,10 +343,24 @@ class TestGetPartitionMapping:
         assert get_partition_mapping({"eu__features": identity}, ["eu.features"], resolver) is identity
         assert get_partition_mapping({"{namespace}.cleaned": identity}, ["eu.cleaned"], resolver) is identity
 
-    def test_first_downstream_dataset_with_a_mapping_wins(self):
-        """A pattern match without a mapping does not stop the lookup."""
+    def test_pattern_match_without_a_mapping_does_not_stop_the_lookup(self):
+        """The next downstream dataset is looked up when the pattern of the first one has no mapping."""
         identity = IdentityPartitionMapping()
         assert get_partition_mapping({"report": identity}, ["eu.cleaned", "report"], self._Resolver()) is identity
+
+    def test_first_downstream_dataset_with_a_mapping_wins(self):
+        """When two downstream datasets have a mapping, the order of the names decides."""
+        first, second = (dg.TimeWindowPartitionMapping(start_offset=offset) for offset in (-1, -2))
+        mappings = {"second": second, "first": first}
+        assert get_partition_mapping(mappings, ["first", "second"], self._Resolver()) is first
+        assert get_partition_mapping(mappings, ["second", "first"], self._Resolver()) is second
+
+    def test_name_then_dagster_name_then_pattern(self):
+        """For one downstream dataset, its own name wins over its Dagster form, which wins over its pattern."""
+        names = ("{namespace}.cleaned", "eu__cleaned", "eu.cleaned")
+        mappings = {name: dg.TimeWindowPartitionMapping(start_offset=-n) for n, name in enumerate(names, start=1)}
+        for name in reversed(names):
+            assert get_partition_mapping(mappings, ["eu.cleaned"], self._Resolver()) is mappings.pop(name)
 
     def test_no_mapping_declared(self):
         """An upstream dataset that declares no mapping gives no mapping, where it raised AttributeError."""
@@ -367,20 +382,20 @@ class TestGetPartitionMapping:
 class TestGetDatasetFromCatalog:
     """Tests for get_dataset_from_catalog."""
 
-    def test_index_access_exception_returns_none(self, caplog):
-        """When the catalog provides only index access and it raises, return None and log info."""
-
-        class BadCatalog:
-            def __getitem__(self, key):
-                raise Exception("unexpected failure in __getitem__")
-
-        bad_catalog = BadCatalog()
-
+    def test_absent_entry_returns_none(self, caplog):
+        """A name with no catalog entry gives None and an info message."""
         with caplog.at_level("INFO"):
-            result = get_dataset_from_catalog(bad_catalog, "missing_ds")
+            assert get_dataset_from_catalog(DataCatalog(), "missing_ds") is None
+        assert "Dataset 'missing_ds' not found in catalog." in caplog.text
 
-            assert result is None
-            assert "Dataset 'missing_ds' not found in catalog." in caplog.text
+    @pytest.mark.parametrize("entry_name", ["report", "{name}"], ids=["entry", "pattern"])
+    def test_entry_that_cannot_be_built_raises_on_every_lookup(self, entry_name):
+        """An entry with an unknown argument is not absent, and its error names the dataset each time."""
+        config = {"type": "pandas.CSVDataset", "filepath": "report.csv", "save_ags": {}}
+        catalog = DataCatalog.from_config({entry_name: config})
+        for _ in range(2):
+            with pytest.raises(DatasetError, match="Dataset 'report' must only contain arguments valid"):
+                get_dataset_from_catalog(catalog, "report")
 
 
 class TestMlflowUtils:
@@ -490,6 +505,63 @@ class TestGetMlflowRunUrl:
 
         with pytest.raises(ValueError, match="Unsupported MLflow tracking URI"):
             get_mlflow_run_url(SimpleNamespace())
+
+
+class TestGetMlflowRunMetadata:
+    """Tests for get_mlflow_run_metadata."""
+
+    @pytest.mark.parametrize(
+        ("tracking_uri", "expected_uri", "expected_base"),
+        [
+            ("https://user:s3cr3t@mlflow.example.com:5000", "https://mlflow.example.com:5000", None),
+            ("https://user:s3cr3t@s3cr3t@mlflow.example.com", "https://mlflow.example.com", None),
+            ("https://s3cr3t@mlflow.example.com/team", "https://mlflow.example.com/team", None),
+            ("postgresql://user:s3cr3t@db:5432/mlflow", "postgresql://db:5432/mlflow", "http://localhost:5000"),
+            (
+                "postgresql://db/mlflow?user=user&password=s3cr3t",
+                "postgresql://db/mlflow",
+                "http://localhost:5000",
+            ),
+            ("postgresql://user:s3/cr3t@db:5432/mlflow", "postgresql://db:5432/mlflow", "http://localhost:5000"),
+            ("postgresql://user:s3#cr3t@db/mlflow", "postgresql://db/mlflow", "http://localhost:5000"),
+            ("postgresql://user:s3?cr3t@db/mlflow", "postgresql://db/mlflow", "http://localhost:5000"),
+            ("postgresql://db/mlflow?password=s3#cr3t", "postgresql://db/mlflow", "http://localhost:5000"),
+            ("sqlite:///folder/a:b@c.db", "sqlite:///folder/a:b@c.db", "http://localhost:5000"),
+            ("https://mlflow.example.com/a@b", "https://mlflow.example.com/a@b", None),
+            ("sqlite:///mlflow.db", "sqlite:///mlflow.db", "http://localhost:5000"),
+        ],
+    )
+    def test_urls_hold_no_credentials(self, monkeypatch, tracking_uri, expected_uri, expected_base):
+        """Remove the user name, the password and the query string from the tracking URI and the run URL."""
+        pytest.importorskip("mlflow")
+        import mlflow  # noqa: F401
+
+        mock_run = SimpleNamespace(info=SimpleNamespace(experiment_id="1", run_id="abc"))
+        monkeypatch.setattr("mlflow.active_run", lambda: mock_run)
+        monkeypatch.setattr("mlflow.get_tracking_uri", lambda: tracking_uri)
+
+        metadata = get_mlflow_run_metadata(SimpleNamespace(ui=SimpleNamespace(host="localhost", port=5000)))
+
+        assert metadata == {
+            "mlflow_experiment_id": "1",
+            "mlflow_run_id": "abc",
+            "mlflow_tracking_uri": expected_uri,
+            "mlflow_run_url": f"{expected_base or expected_uri}/#/experiments/1/runs/abc",
+        }
+
+    def test_error_of_an_unsupported_uri_holds_no_credentials(self, monkeypatch):
+        """The error names the tracking URI without its password."""
+        pytest.importorskip("mlflow")
+        import mlflow  # noqa: F401
+
+        mock_run = SimpleNamespace(info=SimpleNamespace(experiment_id="1", run_id="abc"))
+        monkeypatch.setattr("mlflow.active_run", lambda: mock_run)
+        monkeypatch.setattr("mlflow.get_tracking_uri", lambda: "custom://user:s3cr3t@host")
+
+        with pytest.raises(ValueError, match="custom://host") as excinfo:
+            get_mlflow_run_metadata(SimpleNamespace())
+
+        assert "s3cr3t" not in str(excinfo.value)
 
 
 class TestPydanticModelCreation:

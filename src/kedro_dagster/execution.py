@@ -19,10 +19,12 @@ All three take a `kedro_dagster.execution.KedroRuns` object, which
 ``KedroProjectTranslator.to_dagster`` returns as
 ``DagsterCodeLocation.kedro_runs``.
 
-They refuse a run of a partitioned job, or of a partitioned asset, that has no
-partition key, before any hook fires. `materialize` also refuses a selection
-that holds part of one asset definition, or assets of more than one partition
-group.
+They refuse a run that cannot run, before any hook fires. All three refuse a
+run of a partitioned job or asset that has no partition key, and a range run
+that its nodes cannot run. The wrapped executor and `materialize` refuse assets
+of more than one partition group. The wrapped executor also refuses a
+re-execution of part of a set of nodes that a kedro-mlflow tracking dataset
+links, and `materialize` a selection that holds part of one asset definition.
 
 All three add the run tag ``kedro_dagster/pipeline_hooks``. The node ops of these
 jobs check that tag and fail when it is missing, so that a run never executes
@@ -154,7 +156,9 @@ class KedroRuns:
         Kedro data catalog.
     pipelines : dict[str, frozenset[str]]
         Node names of each registered Kedro pipeline, in the order of the
-        pipeline registry. An asset run reports the pipelines of its nodes.
+        pipeline registry. For each of its nodes, an asset run reports the first
+        pipeline other than ``__default__`` that holds the node, or
+        ``__default__`` when there is none.
     tracking_sets : tuple[frozenset[str], ...]
         Node names of each set of nodes that a kedro-mlflow tracking dataset links.
     jobs : dict[str, KedroJob]
@@ -881,8 +885,9 @@ def with_kedro_hooks(executor_def: dg.ExecutorDefinition, kedro_runs: KedroRuns)
     ``after_pipeline_run`` when every step succeeded or ``on_pipeline_error``
     when a step failed. The hooks fire once per run, in the run worker
     process. An asset run reports the selected Kedro nodes in the
-    ``node_names`` run param and the registered pipelines that hold them in
-    the pipeline name entry. Runs of other jobs and assets run without these
+    ``node_names`` run param. Its pipeline name entry holds, for each of these
+    nodes, the first registered pipeline other than ``__default__`` that holds
+    the node, or ``__default__`` when there is none. Runs of other jobs and assets run without these
     hooks. A run fails before any hook fires when it needs a partition key
     and has none, when its assets belong to more than one partition group, or
     when it is a range run that its nodes cannot run: nodes that run with no
@@ -1130,7 +1135,8 @@ def materialize(
     instance : DagsterInstance or None, optional
         Dagster instance. An ephemeral instance is used when omitted.
     resources : Mapping[str, object] or None, optional
-        Resources of the run.
+        Resources of the run. The pipeline hooks read their run params from
+        ``kedro_runs.kedro_run``, not from a ``kedro_run`` given here.
     partition_key : str or None, optional
         Partition key of the run.
     raise_on_error : bool, optional
@@ -1191,9 +1197,7 @@ def materialize(
         assets=assets,
         resources=resources,
     )
-    # Dagster 1.11 added `resolve_job_def` and deprecated `get_job_def` for asset jobs.
-    resolve_job_def = getattr(job_defs, "resolve_job_def", None) or job_defs.get_job_def
-    job = resolve_job_def(EPHEMERAL_ASSET_JOB)
+    job = job_defs.resolve_job_def(EPHEMERAL_ASSET_JOB)
     execute_kwargs: dict[str, Any] = {
         "run_config": run_config,
         "instance": instance,

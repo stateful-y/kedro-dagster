@@ -434,13 +434,14 @@ def options_group_name_metadata(env: str) -> KedroProjectOptions:
     """Catalog with datasets that have group_name in metadata."""
     catalog = {
         "input_ds": {
-            "type": "MemoryDataset",
+            "type": "pickle.PickleDataset",
+            "filepath": "data/input_ds.pkl",
             "metadata": {
                 "group_name": "custom_external_group",
             },
         },
         "intermediate_ds": {"type": "MemoryDataset"},
-        # The outputs are persisted, so that they are assets.
+        # The input and the outputs are persisted, so that they are assets.
         "output_custom_group": {
             "type": "pickle.PickleDataset",
             "filepath": "data/output_custom_group.pkl",

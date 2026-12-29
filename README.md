@@ -27,7 +27,7 @@ The Kedro-Dagster plugin enables seamless integration between [Kedro](https://ke
   </picture>
 </p>
 
-Currently, Kedro-Dagster supports Kedro versions 1.x, and Dagster versions 1.10.x to 1.13.x.
+Currently, Kedro-Dagster supports Kedro versions 1.x, and Dagster versions 1.10.20 to 1.13.x.
 
 ## What are the features of Kedro-Dagster?
 

@@ -14,12 +14,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DOCS_ROOT = REPO_ROOT / "docs"
 DATASETS_SRC = REPO_ROOT / "src" / "kedro_dagster" / "datasets"
 
-# Fenced ```yaml blocks, keeping the indentation so nested fences (inside
-# MkDocs tabs) are dedented correctly.
-YAML_BLOCK = re.compile(r"^([ \t]*)```+[ \t]*yaml[ \t]*$(.*?)^\1```+[ \t]*$", re.M | re.S)
+# Fenced ```yaml blocks, with or without attributes such as ``title="catalog.yml"``. The
+# indentation is kept, so that nested fences (inside MkDocs tabs) are dedented correctly.
+YAML_BLOCK = re.compile(r"^([ \t]*)```+[ \t]*yaml\b[^\n]*$(.*?)^\1```+[ \t]*$", re.M | re.S)
 
-# Opt-out marker placed on the line before a fence. Fences carry no attributes
-# in these docs, so an HTML comment is the escape hatch; it renders as nothing.
+# Opt-out marker placed on the line before a fence. It is an HTML comment, which renders
+# as nothing.
 SKIP_MARKER = "<!-- dagster-config-test: skip -->"
 
 # A block is treated as dagster.yml configuration when its top-level keys are a
@@ -27,9 +27,8 @@ SKIP_MARKER = "<!-- dagster-config-test: skip -->"
 # credentials.yml and parameter snippets out of scope without marking each one.
 CONFIG_FIELDS = set(KedroDagsterConfig.model_fields)
 
-# Pages whose YAML examples must come from the scenario folders that the tests run.
-# A fence may carry attributes here, such as ``title="catalog.yml"``.
-ANY_YAML_FENCE = re.compile(r"^([ \t]*)```+[ \t]*yaml\b[^\n]*$(.*?)^\1```+[ \t]*$", re.M | re.S)
+# Line that includes a file, in the pages whose YAML examples must come from the scenario
+# folders that the tests run.
 SNIPPET_LINE = re.compile(r'^[ \t]*--8<--[ \t]+"([^"]+)"[ \t]*$')
 SCENARIOS_DIR = "tests/scenarios/partitions/"
 
@@ -56,7 +55,7 @@ def unincluded_yaml_blocks(text: str, repo_root: Path = REPO_ROOT) -> list[str]:
         One message per block that breaks the rule, with the line of its fence.
     """
     problems = []
-    for match in ANY_YAML_FENCE.finditer(text):
+    for match in YAML_BLOCK.finditer(text):
         line_no = text.count("\n", 0, match.start()) + 1
         lines = [line for line in match.group(2).splitlines() if line.strip()]
         snippets = [SNIPPET_LINE.match(line) for line in lines]
@@ -106,7 +105,7 @@ def _iter_yaml_blocks(paths: list[Path]) -> list[tuple[str, int, str, object]]:
             try:
                 parsed = yaml.safe_load(body)
             except yaml.YAMLError:
-                # Malformed YAML is reported by the dedicated test below.
+                # A block that is not valid YAML matches no kind of example.
                 parsed = None
             blocks.append((str(path.relative_to(REPO_ROOT)), line_no, body, parsed))
     return blocks
@@ -159,6 +158,14 @@ def test_documentation_contains_config_examples():
     assert CONFIG_EXAMPLES, "No dagster.yml examples found in docs. The collector is likely broken."
 
 
+def test_collector_reads_fences_with_attributes(tmp_path, monkeypatch):
+    """A fence with a title is collected like a fence without one."""
+    monkeypatch.setattr("tests.test_docs_config_examples.REPO_ROOT", tmp_path)
+    page = tmp_path / "page.md"
+    page.write_text('```yaml\na: 1\n```\n\n```yaml title="dagster.yml"\nb: 2\n```\n', encoding="utf-8")
+    assert [(line_no, parsed) for _, line_no, _, parsed in _iter_yaml_blocks([page])] == [(1, {"a": 1}), (5, {"b": 2})]
+
+
 @pytest.mark.parametrize(
     ("source", "line_no", "body"),
     CONFIG_EXAMPLES,
@@ -196,9 +203,12 @@ def test_documentation_contains_partitioned_dataset_examples():
     ids=[f"{source}:{line_no}:{name}" for source, line_no, name, _ in PARTITIONED_DATASET_EXAMPLES],
 )
 def test_documented_partitioned_dataset_instantiates(source, line_no, name, entry):
-    """Every documented `DagsterPartitionedDataset` entry builds a dataset."""
+    """Every documented `DagsterPartitionedDataset` entry builds a dataset, its partition definition and its mappings."""
     try:
-        AbstractDataset.from_config(name, entry)
+        dataset = AbstractDataset.from_config(name, entry)
+        # The constructor only resolves the classes. These two methods pass them their arguments.
+        dataset._get_partitions_definition()
+        dataset._get_partition_mappings()
     except Exception as exc:  # noqa: BLE001 - any failure is a broken example
         pytest.fail(
             f"{source}:{line_no}: catalog entry {name!r} does not instantiate.\n"

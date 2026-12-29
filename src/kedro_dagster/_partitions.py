@@ -1,8 +1,11 @@
 """Group Kedro nodes by the partition key they run with, and resolve the keys of each read.
 
-This module holds pure functions over a Kedro pipeline, its catalog and Dagster partition
-definitions. They build no other Dagster object, so they can be unit-tested on their own.
-The Dagster version switches for partition definitions stay in this module.
+The load-time functions take a Kedro pipeline, its catalog and Dagster partition
+definitions. They build the datasets of the catalog and log a warning for an entry that
+cannot be built. The run-time functions read the partition keys of an op context, the
+current time and, for a dynamic definition, the keys registered in the Dagster instance.
+No function of this module builds a Dagster op, job, asset or IO manager. The Dagster
+version switches for partition definitions stay in this module.
 """
 
 from __future__ import annotations
@@ -11,6 +14,7 @@ from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from logging import getLogger
 from typing import TYPE_CHECKING, Any
 
 import dagster as dg
@@ -22,6 +26,7 @@ from kedro_dagster.datasets.partitioned_dataset import DagsterPartitionedDataset
 from kedro_dagster.utils import (
     _is_param_name,
     describe_partitions_definition,
+    format_dataset_name,
     format_node_name,
     get_dataset_from_catalog,
     get_partition_mapping,
@@ -39,6 +44,8 @@ if TYPE_CHECKING:
     from kedro.io import CatalogProtocol
     from kedro.pipeline import Pipeline
     from kedro.pipeline.node import Node
+
+LOGGER = getLogger(__name__)
 
 # kedro-mlflow classes that write into the MLflow run of the Dagster run. They are matched
 # by name so that kedro-mlflow stays an optional dependency.
@@ -98,25 +105,57 @@ def is_tracking_dataset(dataset: Any) -> bool:
     return class_name in MLFLOW_METRIC_CLASSES and getattr(dataset, "_run_id", None) is None
 
 
+@dataclass(frozen=True)
+class _CatalogEntry:
+    """Result of building one catalog entry. `dataset` is `None` for an absent or a broken entry."""
+
+    dataset: Any | None = None
+    partitions_def: dg.PartitionsDefinition | None = None
+    error: Exception | None = None
+
+
 class _CatalogView:
     """Classify the datasets of a catalog, with one lookup per dataset name."""
 
     def __init__(self, catalog: CatalogProtocol):
         self._catalog = catalog
-        self._datasets: dict[str, Any] = {}
+        self._entries: dict[str, _CatalogEntry] = {}
+
+    def _entry(self, name: str) -> _CatalogEntry:
+        """Return the catalog entry of a dataset, built once and kept."""
+        if name not in self._entries:
+            self._entries[name] = self._build(name)
+        return self._entries[name]
+
+    def _build(self, name: str) -> _CatalogEntry:
+        """Build the dataset, its partition definition and its mappings, and keep the error of an entry that cannot be built."""
+        try:
+            dataset = get_dataset_from_catalog(self._catalog, name)
+        except Exception as exc:
+            return _CatalogEntry(error=exc)
+        if not isinstance(dataset, DagsterPartitionedDataset):
+            return _CatalogEntry(dataset=dataset)
+        try:
+            partitions_def = dataset._get_partitions_definition()
+            dataset._get_partition_mappings()
+        except ValueError as exc:
+            # These messages do not name the dataset, and their cause holds the reason.
+            error = ValueError(f"Dataset '{name}' cannot be built. {exc}: {exc.__cause__}")
+            error.__cause__ = exc
+            return _CatalogEntry(error=error)
+        return _CatalogEntry(dataset=dataset, partitions_def=partitions_def)
 
     def dataset(self, name: str) -> Any | None:
-        """Return the dataset object of a catalog entry, loaded once and kept."""
-        if name not in self._datasets:
-            self._datasets[name] = get_dataset_from_catalog(self._catalog, name)
-        return self._datasets[name]
+        """Return the dataset object of a catalog entry, or `None` when it is absent or cannot be built."""
+        return self._entry(name).dataset
+
+    def error(self, name: str) -> Exception | None:
+        """Return the error of a catalog entry that exists and cannot be built, or `None`."""
+        return self._entry(name).error
 
     def partitions_def(self, name: str) -> dg.PartitionsDefinition | None:
-        """Return the partition definition of a dataset, or `None` when it is not partitioned."""
-        dataset = self.dataset(name)
-        if isinstance(dataset, DagsterPartitionedDataset):
-            return dataset._get_partitions_definition()
-        return None
+        """Return the partition definition of a dataset, or `None` when it is not partitioned or cannot be built."""
+        return self._entry(name).partitions_def
 
     def is_nothing(self, name: str) -> bool:
         """Whether the dataset is a `DagsterNothingDataset`."""
@@ -127,16 +166,14 @@ class _CatalogView:
         return is_tracking_dataset(self.dataset(name))
 
     def links_nodes(self, name: str) -> bool:
-        """Whether the dataset can only be read in the run that wrote it."""
-        if _is_param_name(name):
+        """Whether the dataset can only be read in the run that wrote it. An entry that cannot be built counts as persisted."""
+        if _is_param_name(name) or self.error(name) is not None:
             return False
         dataset = self.dataset(name)
         return dataset is None or isinstance(dataset, MemoryDataset) or self.is_tracking(name)
 
     def is_run_scoped(self, name: str) -> bool:
-        """Whether each run writes its own copy of the dataset: a tracking dataset or an entry with `metadata.run_scoped: true`."""
-        if self.is_tracking(name):
-            return True
+        """Whether the catalog entry sets `metadata.run_scoped: true`: each run writes its own copy of the dataset."""
         metadata = getattr(self.dataset(name), "metadata", None) or {}
         return metadata.get("run_scoped") is True
 
@@ -183,6 +220,24 @@ def _distinct_definitions(datasets: Iterable[str], view: _CatalogView) -> list[d
     return _distinct_definitions_of(view.partitions_def(name) for name in datasets)
 
 
+def _check_entries(nodes: Iterable[Node], view: _CatalogView, checked: Collection[str]) -> None:
+    """Raise the error of a catalog entry that cannot be built and that a checked node uses, and log the other ones."""
+    broken: dict[str, list[str]] = {}
+    for node in nodes:
+        for dataset_name in dict.fromkeys([*node.inputs, *node.outputs]):
+            error = view.error(dataset_name)
+            if error is None:
+                continue
+            if node.name in checked:
+                raise error
+            broken.setdefault(dataset_name, []).append(node.name)
+    for dataset_name, users in broken.items():
+        LOGGER.warning(
+            f"The catalog entry of '{dataset_name}' cannot be built. Only nodes of pipelines that are not translated "
+            f"use it ({_quote(users)}), so the project still loads. {view.error(dataset_name)}"
+        )
+
+
 def group_nodes(
     pipeline: Pipeline,
     catalog: CatalogProtocol,
@@ -198,6 +253,10 @@ def group_nodes(
     dataset that can only be read in the run that wrote it (an in-memory dataset, a dataset
     absent from the catalog, or a kedro-mlflow tracking dataset) then share one group.
 
+    A catalog entry that exists and cannot be built raises its error when a checked node
+    uses it. Otherwise it logs a warning, and the dataset counts as persisted with no
+    partition definition.
+
     Parameters
     ----------
     pipeline : Pipeline
@@ -208,8 +267,8 @@ def group_nodes(
         Names of the project's partition parameters. A node declares one when
         `params:<name>` is one of its inputs.
     checked_nodes : Collection[str] or None
-        Names of the nodes whose linked sets are checked. Errors in other sets are not
-        raised. `None` checks every node.
+        Names of the nodes whose linked sets and catalog entries are checked. Errors in
+        other sets are not raised. `None` checks every node.
 
     Returns
     -------
@@ -218,11 +277,17 @@ def group_nodes(
 
     Raises
     ------
+    DatasetError
+        If Kedro cannot build the dataset of a catalog entry that a checked node uses.
     ValueError
-        If a checked set cannot run with one partition key. The message lists every error.
+        If the partition definition or a partition mapping of such an entry cannot be
+        built, or if a checked set cannot run with one partition key. For the sets, the
+        message lists every error.
     """
     view = _CatalogView(catalog)
     nodes: list[Node] = list(pipeline.nodes)
+    checked = {node.name for node in nodes} if checked_nodes is None else set(checked_nodes)
+    _check_entries(nodes, view, checked)
     declared_params = {f"params:{name}" for name in partition_params}
 
     reads: dict[str, list[str]] = {}
@@ -346,7 +411,6 @@ def group_nodes(
                 )
             set_errors.append((set_of[name], message))
 
-    checked = set(node_names if checked_nodes is None else checked_nodes)
     raised = [message for members_set, message in set_errors if members_set & checked]
     if raised:
         raise ValueError("\n\n".join(raised))
@@ -367,6 +431,11 @@ def group_nodes(
 @dataclass(frozen=True)
 class UpstreamKeys:
     """Keys of an upstream dataset that one run reads.
+
+    With a time-window mapping, a period that begins before the `start` of the upstream
+    definition, or ends after its `end`, is in neither tuple: it never becomes a partition.
+    Both tuples are empty when every period that the run asks for is such a period or is
+    excluded by the definition.
 
     Parameters
     ----------
@@ -539,7 +608,9 @@ def resolve_upstream_keys(
     -------
     UpstreamKeys
         Keys to read, and keys that are not partitions of the upstream definition. Each key
-        appears once, in the order of the run keys.
+        appears once, in the order of the run keys, or in the order of the upstream
+        definition for a `StaticPartitionMapping`. Periods outside the start and the end of
+        an upstream time-window definition appear in neither tuple.
 
     Raises
     ------
@@ -576,8 +647,9 @@ def resolve_upstream_keys(
             result = mapping.get_upstream_mapped_partitions_result_for_partitions(
                 downstream_def.subset_with_partition_keys(keys), downstream_def, upstream_def
             )
-            for key in result.partitions_subset.get_partition_keys():
-                expected[key] = None
+            # Dagster returns a set, whose order changes from one process to the next.
+            selected = set(result.partitions_subset.get_partition_keys())
+            expected.update(dict.fromkeys(key for key in upstream_def.get_partition_keys() if key in selected))
         else:
             raise ValueError(
                 f"Partition mapping {type(mapping).__name__} does not apply from "
@@ -616,7 +688,8 @@ class PartitionPlan:
     job_partitions : dict[str, PartitionsDefinition or None]
         Partition definition of each declared job, `None` for a job with no key.
     assets : tuple[AssetPlan, ...]
-        One plan per graph-backed asset of the translated nodes.
+        One plan per graph-backed asset of the translated nodes. A linked set in which no
+        node writes a persisted dataset has no asset, so it has no plan here.
     dataset_assets : dict[str, AssetPlan]
         Asset plan of each persisted dataset written by a translated node.
     mappings : dict[tuple[str, str], PartitionMapping]
@@ -1010,8 +1083,8 @@ class _PlanBuilder:
             f"`params:{self.key_param}`, or when it reads one and declares `params:{self.key_param}`."
         )
 
-    def assets(self) -> tuple[AssetPlan, ...]:
-        """Return one asset plan per linked set, with the sets whose assets depend on each other merged into one plan.
+    def merged_sets(self) -> list[tuple[frozenset[str], dg.PartitionsDefinition | None]]:
+        """Return the translated linked sets with their partition definition, merged when their assets depend on each other.
 
         Raises an error when merged sets run with different partition keys.
         """
@@ -1030,7 +1103,7 @@ class _PlanBuilder:
                         edges.setdefault(str(set_ids[writer]), set()).add(str(position))
                         connecting.setdefault((set_ids[writer], position), []).append(dataset)
 
-        plans = []
+        merged_sets = []
         for component in _strongly_connected(labels, edges):
             members = [sets[int(label)] for label in component]
             merged = frozenset().union(*members)
@@ -1052,11 +1125,33 @@ class _PlanBuilder:
                     f"built as one asset, but they run with different partition keys: {described}. Give these nodes "
                     "one partition definition, or persist the dataset that links the nodes of one set."
                 )
-            plans.append(AssetPlan(nodes=merged, graph_name=self._graph_name(merged), partitions_def=groups[0]))
-        return tuple(plans)
+            merged_sets.append((merged, groups[0]))
+        return merged_sets
 
-    def _graph_name(self, nodes: frozenset[str]) -> str:
-        """Return the name of the graph of a set, after its first node, and check that no node has that name."""
+    def assets(
+        self, merged_sets: Iterable[tuple[frozenset[str], dg.PartitionsDefinition | None]]
+    ) -> tuple[AssetPlan, ...]:
+        """Return the asset plan of each set in which a node writes a persisted dataset.
+
+        A set with no such node has no asset, so its graph name is not checked.
+        """
+        # A persisted dataset that no translated node writes has an `AssetSpec`, which shares the
+        # `named_assets` mapping with the graph-backed assets.
+        spec_names = {
+            format_dataset_name(dataset): dataset
+            for name in self.order
+            if name in self.translated
+            for dataset in self.nodes[name].inputs
+            if self.writer.get(dataset) not in self.translated and self._is_persisted(dataset)
+        }
+        return tuple(
+            AssetPlan(nodes=nodes, graph_name=self._graph_name(nodes, spec_names), partitions_def=partitions_def)
+            for nodes, partitions_def in merged_sets
+            if any(self._is_persisted(dataset) for name in nodes for dataset in self.nodes[name].outputs)
+        )
+
+    def _graph_name(self, nodes: frozenset[str], spec_names: Mapping[str, str]) -> str:
+        """Return the name of the graph of a set, after its first node, and check that no node and no dataset asset has it."""
         written = {dataset for name in nodes for dataset in self.nodes[name].outputs}
         roots = [name for name in nodes if not any(dataset in written for dataset in self.nodes[name].inputs)]
         first = min(roots or nodes)
@@ -1067,39 +1162,54 @@ class _PlanBuilder:
                 f"The asset of the nodes linked to '{first}' is a Dagster graph named '{graph_name}', which is also "
                 f"the Dagster name of node '{clashes[0]}'. Rename node '{clashes[0]}'."
             )
+        if graph_name in spec_names:
+            dataset = spec_names[graph_name]
+            raise ValueError(
+                f"The asset of the nodes linked to '{first}' is a Dagster graph named '{graph_name}', which is also "
+                f"the Dagster name of the dataset '{dataset}', an asset that no translated node writes. Rename node "
+                f"'{first}' or dataset '{dataset}'."
+            )
         return graph_name
 
-    def mappings(self, assets: tuple[AssetPlan, ...]) -> dict[tuple[str, str], dg.PartitionMapping]:
-        """Return the partition mapping of each read of a partitioned dataset by a node of a keyed asset.
-
-        Raises an error when two nodes of one asset read one dataset with different mappings.
-        """
+    def mappings(
+        self, merged_sets: Iterable[tuple[frozenset[str], dg.PartitionsDefinition | None]]
+    ) -> dict[tuple[str, str], dg.PartitionMapping]:
+        """Return the partition mapping of each read of a partitioned dataset by a node of a keyed set."""
         table: dict[tuple[str, str], dg.PartitionMapping] = {}
-        for asset in assets:
-            if asset.partitions_def is None:
+        for nodes, partitions_def in merged_sets:
+            if partitions_def is None:
                 continue
-            readers: dict[str, list[tuple[str, dg.PartitionMapping]]] = {}
-            for name in [name for name in self.order if name in asset.nodes]:
+            for name in [name for name in self.order if name in nodes]:
                 for dataset in self.nodes[name].inputs:
                     upstream_def = self.view.partitions_def(dataset)
-                    if upstream_def is None:
-                        continue
-                    mapping = self._resolve(name, dataset, asset.partitions_def, upstream_def)
-                    table[(name, dataset)] = mapping
-                    if self.writer.get(dataset) not in asset.nodes:
-                        readers.setdefault(dataset, []).append((name, mapping))
-            for dataset, reads in readers.items():
-                first_name, first_mapping = reads[0]
-                for name, mapping in reads[1:]:
-                    if mapping != first_mapping:
-                        raise ValueError(
-                            f"Nodes '{first_name}' and '{name}' are built into one asset ('{asset.graph_name}') and "
-                            f"read '{dataset}' with different partition mappings: "
-                            f"{describe_partition_mapping(first_mapping)} and {describe_partition_mapping(mapping)}. "
-                            "An asset reads each upstream dataset with one mapping: declare one mapping, or persist "
-                            "the dataset that links the nodes."
-                        )
+                    if upstream_def is not None:
+                        table[(name, dataset)] = self._resolve(name, dataset, partitions_def, upstream_def)
         return table
+
+    def check_asset_mappings(
+        self, assets: Iterable[AssetPlan], mappings: Mapping[tuple[str, str], dg.PartitionMapping]
+    ) -> None:
+        """Raise an error when two nodes of one asset read one dataset that the asset does not write with different mappings."""
+        for asset in assets:
+            first_reads: dict[str, tuple[str, dg.PartitionMapping]] = {}
+            for (name, dataset), mapping in mappings.items():
+                if name not in asset.nodes or self.writer.get(dataset) in asset.nodes:
+                    continue
+                first_name, first_mapping = first_reads.setdefault(dataset, (name, mapping))
+                if mapping == first_mapping:
+                    continue
+                described = " and ".join(
+                    f"{describe_partition_mapping(read_mapping)} for '{reader}'"
+                    + (f", which writes {_quote(written)}," if (written := self._writes_partitioned(reader)) else "")
+                    for reader, read_mapping in ((first_name, first_mapping), (name, mapping))
+                )
+                raise ValueError(
+                    f"Nodes '{first_name}' and '{name}' are built into one asset ('{asset.graph_name}'), which runs "
+                    f"per key of {describe_partitions_definition(asset.partitions_def)}, and read "
+                    f"{_describe_datasets([dataset], self.view)} with different partition mappings: "
+                    f"{described.rstrip(',')}. An asset reads each upstream dataset with one mapping: declare one "
+                    "mapping, or persist the dataset that links the nodes."
+                )
 
     def _read_context(self, name: str, dataset: str, partitions_def: dg.PartitionsDefinition) -> str:
         """Return the start of the error messages about a read: the node, its definition, the datasets it writes and the dataset it reads."""
@@ -1237,16 +1347,21 @@ class _PlanBuilder:
             and isinstance(upstream_def, dg.StaticPartitionsDefinition)
             and not upstream.allow_missing_partitions
         ):
-            for key in partitions_def.get_partition_keys():
-                selection = resolve_upstream_keys(
+            unmapped = [
+                key
+                for key in partitions_def.get_partition_keys()
+                if not resolve_upstream_keys(
                     partitions_def, upstream_def, mapping, [key], current_time=self.current_time
+                ).expected
+            ]
+            if unmapped:
+                subject = "keys" if len(unmapped) > 1 else "key"
+                verb = "select" if len(unmapped) > 1 else "selects"
+                raise ValueError(
+                    f"{context}. The {subject} {_quote(unmapped)} {verb} no key of '{dataset}'. Map each key under "
+                    f"`partition_mapping`, or set `allow_missing_partitions: true` in the catalog entry of "
+                    f"'{dataset}'."
                 )
-                if not selection.expected:
-                    raise ValueError(
-                        f"{context}. The key '{key}' selects no key of '{dataset}'. Map it under "
-                        f"`partition_mapping`, or set `allow_missing_partitions: true` in the catalog entry of "
-                        f"'{dataset}'."
-                    )
 
     def tracking_sets(self) -> tuple[frozenset[str], ...]:
         """Return the linked sets that a kedro-mlflow tracking dataset links, in the order of their first node."""
@@ -1309,8 +1424,13 @@ def plan_partitions(
 
     Raises
     ------
+    DatasetError
+        If Kedro cannot build the dataset of a catalog entry that a translated node uses.
     ValueError
-        If a set, a job, an asset or a mapping cannot run with one partition key, or if a
+        If the partition definition or a partition mapping of such an entry cannot be
+        built, or if a set, a job, an asset or a mapping cannot run with one partition key,
+        or if the graph name of an asset is also the Dagster name of a translated node or
+        of a dataset asset that no translated node writes, or if a
         translated node declares a partition parameter that is missing from the Kedro
         parameters, or a start or end parameter in a group with no time window, or if a
         translated node that opts in to range runs runs with no key, runs per key of a
@@ -1322,8 +1442,10 @@ def plan_partitions(
     builder.check_parameters()
     range_maxima = builder.range_maxima(max_keys_per_run, range_nodes or {})
     job_partitions = builder.job_partitions()
-    assets = builder.assets()
-    mappings = builder.mappings(assets)
+    merged_sets = builder.merged_sets()
+    assets = builder.assets(merged_sets)
+    mappings = builder.mappings(merged_sets)
+    builder.check_asset_mappings(assets, mappings)
     return PartitionPlan(
         grouping=builder.grouping,
         job_partitions=job_partitions,

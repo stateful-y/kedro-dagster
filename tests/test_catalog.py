@@ -6,6 +6,7 @@ import base64
 import datetime
 import importlib
 import inspect
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NewType
@@ -207,8 +208,6 @@ class TestCatalogTranslatorScenarios:
                 assert f"{env}__{asset_name}_io_manager" in named_io_managers
             elif ds_type == "MemoryDataset":
                 assert f"{env}__{asset_name}_io_manager" not in named_io_managers
-            elif ds_type == "kedro_dagster.datasets.DagsterPartitionedDataset":
-                assert f"{env}__{asset_name}_io_manager" in named_io_managers
             elif ds_type == "kedro_dagster.datasets.DagsterNothingDataset":
                 assert f"{env}__{ds_name}_io_manager" not in named_io_managers
 
@@ -534,6 +533,20 @@ class TestKeyedAccess:
         manager("cleaned").handle_output(_output_context("clean", "2024-06-05"), {"2024-06-05": _frame(5)})
         assert sorted(path.name for path in (tmp_path / "cleaned").iterdir()) == ["2024-06-05.csv"]
 
+    @pytest.mark.parametrize("days", [["05"], ["05", "06"]], ids=["key", "range"])
+    def test_run_keeps_the_other_partitions_when_overwrite_is_true(self, tmp_path, request, days):
+        """Only a run with no key removes the partitions that it does not write."""
+        cleaned = _partitioned(tmp_path / "cleaned", DAILY, overwrite=True)
+        cleaned.save_partitions({"2024-06-04": _frame(4)})
+        datasets = {"raw": _partitioned(tmp_path / "raw", DAILY), "cleaned": cleaned}
+        manager, _ = _translate([node(_identity, "raw", "cleaned", name="clean")], datasets)
+        keys = [f"2024-06-{day}" for day in days]
+        if len(keys) > 1:
+            request.getfixturevalue("range_run")(keys[0], keys[-1])
+        context = _output_context("clean", keys[0] if len(keys) == 1 else None)
+        manager("cleaned").handle_output(context, {key: _frame(1) for key in keys})
+        assert sorted(path.stem for path in (tmp_path / "cleaned").iterdir()) == ["2024-06-04", *keys]
+
     def test_run_with_no_key_reads_every_stored_partition(self, daily_chain):
         manager, _, _ = daily_chain
         data = manager("raw").load_input(_input_context("clean"))
@@ -562,15 +575,16 @@ class TestKeyedAccess:
             "get_partition_keys",
             lambda *args, **kwargs: pytest.fail("the keys of a definition were enumerated"),
         )
-        raw_calls = CountingFilesystem(raw, monkeypatch)
-        cleaned_calls = CountingFilesystem(cleaned, monkeypatch)
+        # Both datasets use one local filesystem object, so one counter sees the calls of both.
+        counter = CountingFilesystem(raw, monkeypatch)
 
         data = manager("raw").load_input(_input_context("clean", "2024-03-05-1300"))
+        assert counter.calls == ["exists"]
+        counter.calls.clear()
         manager("cleaned").handle_output(_output_context("clean", "2024-03-05-1300"), {"2024-03-05-1300": _frame(2)})
 
         assert list(data) == ["2024-03-05-1300"]
-        assert raw_calls.calls == ["exists"]
-        assert len(cleaned_calls.calls) <= 1  # one written key, and a listing would have raised
+        assert counter.calls == []
         assert (tmp_path / "cleaned" / "2024-03-05-1300.csv").is_file()
 
 
@@ -761,6 +775,18 @@ class TestWriteCheck:
         assert not (tmp_path / "cleaned").exists()
         assert _events(context) == []
 
+    @pytest.mark.parametrize("key", [pd.Timestamp("2024-06-05"), datetime.date(2024, 6, 5), 20240605])
+    @pytest.mark.parametrize("run_key", ["2024-06-05", None], ids=["key", "no-key"])
+    def test_key_that_is_not_a_string_fails_before_any_file_is_written(self, daily_chain, key, run_key):
+        manager, _, tmp_path = daily_chain
+        with pytest.raises(ValueError) as error:
+            manager("cleaned").handle_output(_output_context("clean", run_key), {key: _frame(5)})
+        message = str(error.value)
+        for text in ("Node 'clean'", "not strings", "'cleaned'", repr(key)):
+            assert text in message
+        assert ("the run key '2024-06-05'" in message) is (run_key is not None)
+        assert not (tmp_path / "cleaned").exists()
+
     def test_empty_dictionary_fails(self, daily_chain):
         manager, _, tmp_path = daily_chain
         with pytest.raises(ValueError) as error:
@@ -829,15 +855,46 @@ class TestKeyCheckOfARunWithNoKey:
         assert not (tmp_path / "data" / "parts").exists()
         assert not (tmp_path / "other").exists()
 
+    @pytest.mark.parametrize("character", ["\t", "\n", "\r", "\x00", "\x7f"])
+    def test_key_with_a_control_character_fails_before_any_file_is_written(self, tmp_path, character):
+        """The URL parser removes a tab or a newline, which turns `.<tab>.` into `..` under a path with a protocol."""
+        parts = DagsterPartitionedDataset(
+            path=f"file://{(tmp_path / 'data').as_posix()}",
+            dataset={"type": "pandas.CSVDataset"},
+            partition={"type": "DynamicPartitionsDefinition", "name": "files"},
+            filename_suffix=".csv",
+        )
+        manager, _ = _translate(
+            [node(_identity, "archive", "parts", name="split")], {"archive": _Stored(), "parts": parts}
+        )
+        with pytest.raises(ValueError) as error:
+            manager("parts").handle_output(_output_context("split"), {f".{character}./escaped": _frame(1)})
+        message = str(error.value)
+        assert "control character" in message
+        assert repr(f".{character}./escaped") in message
+        assert not (tmp_path / "escaped.csv").exists()
+        assert not (tmp_path / "data").exists()
+
+    @pytest.mark.skipif(os.name == "nt", reason="Windows does not accept a colon in a file name")
+    def test_key_with_one_letter_before_a_colon_is_written(self, tmp_path):
+        definition = {"type": "StaticPartitionsDefinition", "partition_keys": ["A:2024"]}
+        self._split(tmp_path, definition).handle_output(_output_context("split"), {"A:2024": _frame(1)})
+        assert (tmp_path / "parts" / "A:2024.csv").is_file()
+
     def test_key_with_a_sub_folder_is_written(self, tmp_path):
         dynamic = {"type": "DynamicPartitionsDefinition", "name": "files"}
         self._split(tmp_path, dynamic).handle_output(_output_context("split"), {"2024/f1": _frame(1)})
         assert (tmp_path / "parts" / "2024" / "f1.csv").is_file()
 
-    def test_dynamic_key_without_an_instance_is_written_and_not_registered(self, tmp_path):
+    def test_dynamic_key_without_an_instance_is_written_and_not_registered(self, tmp_path, mocker):
         dynamic = {"type": "DynamicPartitionsDefinition", "name": "files"}
-        self._split(tmp_path, dynamic).handle_output(_output_context("split"), {"f1": _frame(1)})
+        register = mocker.spy(dg.DagsterInstance, "add_dynamic_partitions")
+        context = _output_context("split")
+        warning = mocker.patch.object(context.log, "warning")
+        self._split(tmp_path, dynamic).handle_output(context, {"f1": _frame(1)})
         assert (tmp_path / "parts" / "f1.csv").is_file()
+        register.assert_not_called()
+        warning.assert_called_once_with("No Dagster instance: the keys written to 'parts' are not registered.")
 
 
 def test_keyed_run_of_a_dynamic_key_outside_the_dataset_path_fails(tmp_path, instance):
@@ -851,6 +908,244 @@ def test_keyed_run_of_a_dynamic_key_outside_the_dataset_path_fails(tmp_path, ins
     with pytest.raises(ValueError, match="outside the dataset path"):
         manager("cleaned").handle_output(_output_context("clean", "../other"), {"../other": _frame(1)})
     assert not (tmp_path / "other.csv").exists()
+
+
+class TestOpsThatAreNotKedroNodes:
+    """A hand-written op reads and writes the keys that Dagster resolves from its own asset."""
+
+    CLEANED = dg.AssetKey(["base", "cleaned"])
+    DAILY_DEF = dg.DailyPartitionsDefinition(start_date="2024-06-01")
+
+    def _run(self, tmp_path, instance, asset, days=("04", "05"), dataset=None, raw_definition=DAILY, **kwargs):
+        """Materialize a hand-written asset next to the asset of `cleaned`, daily by default."""
+        cleaned = dataset or _partitioned(tmp_path / "cleaned", DAILY)
+        cleaned.save_partitions({f"2024-06-{day}": _frame(int(day)) for day in days})
+        manager, _ = _translate(
+            [node(_identity, "raw", "cleaned", name="clean")],
+            {"raw": _partitioned(tmp_path / "raw", raw_definition), "cleaned": cleaned},
+        )
+        definition = cleaned._get_partitions_definition()
+        spec = dg.AssetSpec(self.CLEANED, partitions_def=definition).with_io_manager_key("cleaned_io_manager")
+        return dg.materialize(
+            [asset, spec],
+            selection=[asset],
+            resources={"cleaned_io_manager": manager("cleaned")},
+            instance=instance,
+            raise_on_error=False,
+            **kwargs,
+        )
+
+    def _reader(self, partitions_def=None, mapping=None):
+        """Return an asset that reads `cleaned` and the list of the keys that it received."""
+        received = []
+
+        @dg.asset(
+            name="reader",
+            partitions_def=partitions_def,
+            ins={"cleaned": dg.AssetIn(key=self.CLEANED, partition_mapping=mapping)},
+        )
+        def reader(cleaned) -> None:
+            received.extend(cleaned)
+
+        return reader, received
+
+    @staticmethod
+    def _message(result):
+        (failure,) = [event for event in result.all_events if event.is_step_failure]
+        error = failure.step_failure_data.error
+        while error.cause is not None:
+            error = error.cause
+        return error.message
+
+    def test_daily_asset_reads_the_key_of_the_run(self, tmp_path, instance):
+        reader, received = self._reader(self.DAILY_DEF)
+        assert self._run(tmp_path, instance, reader, partition_key="2024-06-05").success
+        assert received == ["2024-06-05"]
+
+    def test_weekly_asset_follows_the_mapping_of_its_asset_in(self, tmp_path, instance):
+        """The mapping selects the previous week, which the default mapping does not."""
+        weekly = dg.WeeklyPartitionsDefinition(start_date="2024-06-02")
+        reader, received = self._reader(weekly, dg.TimeWindowPartitionMapping(start_offset=-1, end_offset=-1))
+        days = [f"{day:02}" for day in range(1, 17)]
+        assert self._run(tmp_path, instance, reader, days, partition_key="2024-06-09").success
+        assert received == [f"2024-06-{day:02}" for day in range(2, 9)]
+
+    def test_range_run_reads_the_keys_of_the_range(self, tmp_path, instance):
+        reader, received = self._reader(self.DAILY_DEF)
+        tags = {
+            "dagster/asset_partition_range_start": "2024-06-04",
+            "dagster/asset_partition_range_end": "2024-06-05",
+        }
+        assert self._run(tmp_path, instance, reader, ["03", "04", "05", "06"], tags=tags).success
+        assert received == ["2024-06-04", "2024-06-05"]
+
+    @pytest.mark.parametrize("allow_missing", [False, True])
+    def test_missing_partition(self, tmp_path, instance, allow_missing):
+        reader, received = self._reader(self.DAILY_DEF)
+        cleaned = _partitioned(tmp_path / "cleaned", DAILY, allow_missing_partitions=allow_missing)
+        result = self._run(tmp_path, instance, reader, ["04"], cleaned, partition_key="2024-06-05")
+        assert result.success is allow_missing
+        assert received == []
+        if not allow_missing:
+            for text in ("'reader'", "'cleaned'", "are missing: '2024-06-05'"):
+                assert text in self._message(result)
+
+    @pytest.mark.parametrize("allow_missing", [False, True])
+    def test_static_mapping_that_selects_no_key(self, tmp_path, instance, allow_missing):
+        static = dg.StaticPartitionsDefinition(["p1", "p2"])
+        reader, received = self._reader(static, dg.StaticPartitionMapping({"p1": "p1"}))
+        cleaned = _partitioned(tmp_path / "cleaned", STATIC, allow_missing_partitions=allow_missing)
+        raw = _partitioned(tmp_path / "raw", STATIC)
+        manager, _ = _translate([node(_identity, "raw", "cleaned", name="clean")], {"raw": raw, "cleaned": cleaned})
+        spec = dg.AssetSpec(self.CLEANED, partitions_def=static).with_io_manager_key("cleaned_io_manager")
+        result = dg.materialize(
+            [reader, spec],
+            selection=[reader],
+            resources={"cleaned_io_manager": manager("cleaned")},
+            instance=instance,
+            raise_on_error=False,
+            partition_key="p2",
+        )
+        assert result.success is allow_missing
+        assert received == []
+        if not allow_missing:
+            assert "Op 'reader' reads no partition of 'cleaned'" in self._message(result)
+
+    def test_static_keys_are_read_in_the_order_of_the_definition(self, tmp_path, instance):
+        """Dagster returns the keys of a static definition as a set, whose order changes between processes."""
+        names = ["delta", "alpha", "echo", "bravo", "charlie"]
+        definition = {"type": "StaticPartitionsDefinition", "partition_keys": names}
+        cleaned = _partitioned(tmp_path / "cleaned", definition)
+        cleaned.save_partitions({name: _frame(1) for name in names})
+        raw = _partitioned(tmp_path / "raw", definition)
+        manager, _ = _translate([node(_identity, "raw", "cleaned", name="clean")], {"raw": raw, "cleaned": cleaned})
+        reader, received = self._reader(
+            dg.StaticPartitionsDefinition(["one"]), dg.StaticPartitionMapping(dict.fromkeys(names, "one"))
+        )
+        spec = dg.AssetSpec(self.CLEANED, partitions_def=cleaned._get_partitions_definition())
+        assert dg.materialize(
+            [reader, spec.with_io_manager_key("cleaned_io_manager")],
+            selection=[reader],
+            resources={"cleaned_io_manager": manager("cleaned")},
+            instance=instance,
+            partition_key="one",
+        ).success
+        assert received == names
+
+    def test_unpartitioned_asset_reads_every_stored_partition(self, tmp_path, instance):
+        reader, received = self._reader()
+        assert self._run(tmp_path, instance, reader).success
+        assert received == ["2024-06-04", "2024-06-05"]
+
+    def test_daily_asset_reads_every_partition_of_an_unpartitioned_asset(self, tmp_path, instance):
+        """The asset of a dataset that a node writes in a run with no key has no partition definition."""
+        cleaned = _partitioned(tmp_path / "cleaned", DAILY)
+        cleaned.save_partitions({"2024-06-04": _frame(4), "2024-06-05": _frame(5)})
+        manager, _ = _translate(
+            [node(_identity, "archive", "cleaned", name="split")],
+            {
+                "archive": _Stored(),
+                "cleaned": cleaned,
+            },
+        )
+        reader, received = self._reader(self.DAILY_DEF)
+        assert dg.materialize(
+            [reader, dg.AssetSpec(self.CLEANED).with_io_manager_key("cleaned_io_manager")],
+            selection=[reader],
+            resources={"cleaned_io_manager": manager("cleaned")},
+            instance=instance,
+            partition_key="2024-06-05",
+        ).success
+        assert received == ["2024-06-04", "2024-06-05"]
+
+    def test_dynamic_key_outside_the_dataset_path_fails(self, tmp_path, instance):
+        definition = {"type": "DynamicPartitionsDefinition", "name": "files"}
+        # With missing partitions allowed, only the path check can fail the read.
+        cleaned = _partitioned(tmp_path / "cleaned", definition, allow_missing_partitions=True)
+        instance.add_dynamic_partitions("files", ["f1", "../other"])
+        reader, received = self._reader(dg.DynamicPartitionsDefinition(name="files"))
+        result = self._run(tmp_path, instance, reader, [], cleaned, raw_definition=definition, partition_key="../other")
+        assert not result.success
+        assert "outside the dataset path" in self._message(result)
+        assert received == []
+
+    def test_op_of_a_partitioned_job_reads_every_stored_partition(self, tmp_path, instance):
+        """An op that belongs to no asset has no mapping, also in a run with a key.
+
+        Dagster resolves keys for the partitioned source asset that the op reads.
+        """
+        cleaned = _partitioned(tmp_path / "cleaned", DAILY)
+        cleaned.save_partitions({"2024-06-04": _frame(4), "2024-06-05": _frame(5)})
+        datasets = {"raw": _partitioned(tmp_path / "raw", DAILY), "cleaned": cleaned}
+        manager, _ = _translate([node(_identity, "raw", "cleaned", name="clean")], datasets)
+        received = []
+
+        source = dg.SourceAsset(self.CLEANED, partitions_def=self.DAILY_DEF, io_manager_key="cleaned_io_manager")
+
+        @dg.op
+        def read_cleaned(cleaned):
+            received.extend(cleaned)
+
+        @dg.job(partitions_def=self.DAILY_DEF)
+        def read_job():
+            read_cleaned(source)
+
+        defs = dg.Definitions(assets=[source], jobs=[read_job], resources={"cleaned_io_manager": manager("cleaned")})
+        job = defs.get_repository_def().get_job("read_job")
+        assert job.execute_in_process(instance=instance, partition_key="2024-06-05").success
+        assert received == ["2024-06-04", "2024-06-05"]
+
+    def _writer(self, keys, partitions_def):
+        @dg.asset(key=self.CLEANED, partitions_def=partitions_def, io_manager_key="cleaned_io_manager")
+        def writer():
+            return {key: _frame(1) for key in keys}
+
+        return writer
+
+    def _write(self, tmp_path, instance, keys, partitions_def, **kwargs):
+        datasets = {"raw": _partitioned(tmp_path / "raw", DAILY), "cleaned": _partitioned(tmp_path / "cleaned", DAILY)}
+        manager, _ = _translate([node(_identity, "raw", "cleaned", name="clean")], datasets)
+        return dg.materialize(
+            [self._writer(keys, partitions_def)],
+            resources={"cleaned_io_manager": manager("cleaned")},
+            instance=instance,
+            raise_on_error=False,
+            **kwargs,
+        )
+
+    def test_daily_asset_writes_the_key_of_the_run(self, tmp_path, instance):
+        result = self._write(tmp_path, instance, ["2024-06-05"], self.DAILY_DEF, partition_key="2024-06-05")
+        assert result.success
+        assert [path.name for path in (tmp_path / "cleaned").iterdir()] == ["2024-06-05.csv"]
+        (event,) = result.get_asset_materialization_events()
+        assert event.partition == "2024-06-05"
+        assert "written_keys" not in event.materialization.metadata
+
+    def test_daily_asset_that_returns_another_key_writes_nothing(self, tmp_path, instance):
+        result = self._write(tmp_path, instance, ["2024-06-04"], self.DAILY_DEF, partition_key="2024-06-05")
+        assert not result.success
+        for text in ("'cleaned'", "returned the keys '2024-06-04'", "the run for the key '2024-06-05'"):
+            assert text in self._message(result)
+        assert not (tmp_path / "cleaned").exists()
+
+    def test_unpartitioned_asset_writes_every_returned_key(self, tmp_path, instance):
+        keys = ["2024-06-04", "2024-06-05"]
+        assert self._write(tmp_path, instance, keys, None).success
+        assert sorted(path.stem for path in (tmp_path / "cleaned").iterdir()) == keys
+
+    def test_asset_with_another_definition_cannot_write_a_key_outside_the_dataset_definition(self, tmp_path, instance):
+        """The run key of the asset is not a key of the daily definition of the dataset."""
+        result = self._write(tmp_path, instance, ["foo"], dg.StaticPartitionsDefinition(["foo"]), partition_key="foo")
+        assert not result.success
+        for text in ("Op 'base__cleaned'", "returned the keys 'foo'", "not keys of its partition definition"):
+            assert text in self._message(result)
+        assert not (tmp_path / "cleaned").exists()
+
+    def test_unpartitioned_asset_cannot_write_a_key_outside_the_dataset_definition(self, tmp_path, instance):
+        result = self._write(tmp_path, instance, ["2024-06-05", "foo"], None)
+        assert not result.success
+        assert "returned the keys 'foo'" in self._message(result)
+        assert not (tmp_path / "cleaned").exists()
 
 
 class TestMaterializations:

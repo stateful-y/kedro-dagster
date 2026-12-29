@@ -12,6 +12,7 @@ from kedro.framework.startup import bootstrap_project
 from kedro.io import DataCatalog, MemoryDataset
 from kedro.pipeline import Pipeline, node
 from kedro.pipeline.node import Node
+from kedro_datasets.pickle import PickleDataset
 
 from kedro_dagster.catalog import CatalogTranslator
 from kedro_dagster.nodes import NodeTranslator
@@ -105,7 +106,8 @@ class TestNodeTranslatorOps:
         named_ops, named_assets = node_translator.to_dagster()
         op_key = format_node_name(no_out_node.name)
         assert op_key in named_ops
-        assert format_node_name(no_out_node.name) not in named_assets
+        # No node of the project writes a persisted dataset, so there is no asset.
+        assert named_assets == {}
 
         op = node_translator.create_op(no_out_node)
         out_keys = list(op.outs.keys())
@@ -353,6 +355,11 @@ class TestNodeTranslatorGroupName:
         assert spec.group_name == "custom_output_group"
         assert "group_name" not in spec.metadata
 
+        # The specification of an input that no node writes follows the same rule.
+        input_spec = named_assets["input_ds"]
+        assert input_spec.group_name == "custom_external_group"
+        assert "group_name" not in input_spec.metadata
+
 
 def _no_output(x):
     return None
@@ -399,3 +406,58 @@ class TestNodeOpReturnValue:
         result = op_def(dg.build_op_context(resources={"io_manager": dg.mem_io_manager}, op_config={}), input_data=5)
 
         assert result == expected
+
+
+class TestTranslatorMethodsBeforeToDagster:
+    """`create_asset` and `create_op` give the same result with and without a call of `to_dagster`."""
+
+    @pytest.fixture
+    def make_translator(self, mocker):
+        """Return a function that builds a translator of a node with a persisted and an unread in-memory output."""
+        mocker.patch("kedro_dagster.nodes._get_node_group_name", return_value="test_pipeline")
+
+        def make():
+            pipeline = Pipeline([
+                node(_two_outputs, "raw", ["cleaned", "scratch"], name="clean"),
+                node(_no_output, "scratch", None, name="audit"),
+            ])
+            catalog = DataCatalog(
+                datasets={name: PickleDataset(filepath=f"{name}.pkl") for name in ("raw", "cleaned")}
+                | {"scratch": MemoryDataset()}
+            )
+            return NodeTranslator(
+                pipelines=[pipeline],
+                catalog=catalog,
+                hook_manager=mocker.Mock(),
+                run_id="test_run",
+                named_resources={},
+                env="base",
+            )
+
+        return make
+
+    def test_create_asset_alone(self, make_translator):
+        """`create_asset` builds the asset of a set, with the op that `create_op` returns."""
+        translator = make_translator()
+        (asset_plan,) = translator._plan().assets
+
+        asset = translator.create_asset(asset_plan)
+
+        assert asset.keys == {dg.AssetKey(["base", "cleaned"])}
+        clean = translator._nodes["clean"]
+        assert asset.node_def.node_named("clean").definition is translator.create_op(clean)
+
+    def test_create_op_alone(self, make_translator):
+        """An output that no node of the asset graph reads is optional before and after `to_dagster`."""
+        before = make_translator()
+        after = make_translator()
+        named_ops, _ = after.to_dagster()
+
+        op = before.create_op(before._nodes["clean"])
+
+        assert {name: out.is_required for name, out in op.outs.items()} == {"cleaned": True, "scratch": False}
+        assert after.create_op(after._nodes["clean"]) is named_ops["clean"]
+        assert {name: out.is_required for name, out in named_ops["clean"].outs.items()} == {
+            "cleaned": True,
+            "scratch": False,
+        }

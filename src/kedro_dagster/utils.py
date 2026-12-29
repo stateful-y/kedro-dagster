@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import dagster as dg
 from jinja2 import Environment, FileSystemLoader
+from kedro.io import DatasetNotFoundError
 from pydantic import create_model
 
 from kedro_dagster.constants import DAGSTER_ALLOWED_PATTERN, DAGSTER_GROUP_SEPARATOR, KEDRO_DAGSTER_SEPARATOR
@@ -222,11 +223,10 @@ def is_nothing_asset_name(catalog: "CatalogProtocol", dataset_name: str) -> bool
 
 
 def get_dataset_from_catalog(catalog: "CatalogProtocol", dataset_name: str) -> Any | None:
-    """Retrieve a dataset instance from a Kedro catalog across versions.
+    """Return a dataset of a Kedro catalog, or ``None`` when the catalog has no entry for it.
 
-    This helper avoids relying on the private ``_get_dataset`` when it is not
-    available (as in some Kedro 1.x catalog wrappers) and falls back to
-    mapping-like access when possible.
+    An entry that exists and cannot be built is not absent: its error is raised, on every
+    lookup.
 
     Parameters
     ----------
@@ -240,6 +240,12 @@ def get_dataset_from_catalog(catalog: "CatalogProtocol", dataset_name: str) -> A
     Any or None
         Dataset instance if found, else ``None``.
 
+    Raises
+    ------
+    DatasetError
+        If the catalog has an entry for the dataset and Kedro cannot build it, for example
+        because of an unknown class or argument.
+
     See Also
     --------
     `kedro_dagster.utils.is_nothing_asset_name` :
@@ -247,33 +253,19 @@ def get_dataset_from_catalog(catalog: "CatalogProtocol", dataset_name: str) -> A
     `kedro_dagster.catalog.CatalogTranslator` :
         Translates catalog datasets into Dagster IO managers.
     """
+    # Kedro removes an entry from this private dictionary before it builds the dataset.
+    lazy_datasets = getattr(catalog, "_lazy_datasets", {})
+    lazy_dataset = lazy_datasets.get(dataset_name)
     result = None
-    get_method = getattr(catalog, "_get_dataset", None)
-    if callable(get_method):  # pragma: no cover
-        try:
-            result = get_method(dataset_name)
-        except Exception:
-            result = None
-    else:
-        # Mapping-like .get(name[, default])
-        get_method = getattr(catalog, "get", None)
-        if callable(get_method):
-            try:
-                result = get_method(dataset_name)
-            except TypeError:  # pragma: no cover
-                # Some get() signatures require a default
-                try:
-                    result = get_method(dataset_name, None)
-                except Exception:
-                    result = None
-            except Exception:  # pragma: no cover
-                result = None
-        else:
-            # Index access fallback
-            try:
-                result = catalog[dataset_name]
-            except Exception:
-                result = None
+    try:
+        result = catalog.get(dataset_name)
+    except DatasetNotFoundError:
+        pass
+    except Exception:
+        if lazy_dataset is not None:
+            # Without the entry, the next lookup would report the dataset as absent.
+            lazy_datasets[dataset_name] = lazy_dataset
+        raise
 
     if result is None:
         LOGGER.info(f"Dataset '{dataset_name}' not found in catalog.")
@@ -753,6 +745,23 @@ def get_mlflow_resource_from_config(mlflow_config: "BaseModel") -> dg.ResourceDe
 _LOCAL_MLFLOW_STORE_SCHEMES = frozenset({"file", "sqlite", "postgresql", "mysql", "mssql"})
 
 
+def _remove_url_credentials(url: str) -> str:
+    """Return a URL without its user name, password and query string.
+
+    The URL of a tracking server or of a database can hold credentials before the
+    host, or in the query string. In a database URL, the password can hold the
+    characters ``/``, ``?`` and ``#`` as SQLAlchemy reads it, and the query string
+    ends with the URL.
+    """
+    if "://" not in url:
+        return url
+    if url.lower().startswith(("http://", "https://")):
+        url = re.sub(r"^([^:/?#]+://)[^/?#]*@", r"\1", url)
+        return re.sub(r"\?[^#]*", "", url, count=1)
+    url = re.sub(r"^([^:/?#]+://)(?:[^/?#]*|[^:/]*:[^@]*)@", r"\1", url)
+    return url.split("?", 1)[0]
+
+
 def get_mlflow_run_url(mlflow_config: "BaseModel") -> str:
     """Return a fully functional MLflow UI URL for the currently active run.
 
@@ -797,11 +806,14 @@ def get_mlflow_run_url(mlflow_config: "BaseModel") -> str:
         base = f"http://{host}:{port}"
         return f"{base}/#/experiments/{exp_id}/runs/{run_id}"
 
-    raise ValueError(f"Unsupported MLflow tracking URI: {tracking_uri}")
+    raise ValueError(f"Unsupported MLflow tracking URI: {_remove_url_credentials(tracking_uri)}")
 
 
 def get_mlflow_run_metadata(mlflow_config: "BaseModel | None") -> dict[str, str] | None:
     """Return the metadata of the active MLflow run, to attach to Dagster events.
+
+    The two URLs hold no credentials: the user name, the password and the query
+    string of the tracking URI are removed.
 
     Parameters
     ----------
@@ -832,8 +844,8 @@ def get_mlflow_run_metadata(mlflow_config: "BaseModel | None") -> dict[str, str]
     return {
         "mlflow_experiment_id": run.info.experiment_id,
         "mlflow_run_id": run.info.run_id,
-        "mlflow_tracking_uri": mlflow.get_tracking_uri(),
-        "mlflow_run_url": get_mlflow_run_url(mlflow_config),
+        "mlflow_tracking_uri": _remove_url_credentials(mlflow.get_tracking_uri()),
+        "mlflow_run_url": _remove_url_credentials(get_mlflow_run_url(mlflow_config)),
     }
 
 

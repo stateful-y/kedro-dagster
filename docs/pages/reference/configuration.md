@@ -174,7 +174,9 @@ The offset fields set when the run of each period starts:
 | `minute_of_hour` | 0 to 59 | Hourly, daily, weekly, monthly |
 | `hour_of_day` | 0 to 23 | Daily, weekly, monthly |
 | `day_of_week` | 0 (Sunday) to 6 (Saturday) | Weekly |
-| `day_of_month` | 1 to 31 | Monthly |
+| `day_of_month` | 1 to 28 | Monthly |
+
+`day_of_month` rejects 29, 30 and 31. The schedule would not tick in the months that lack that day, and each tick requests only the newest complete period, so some periods would never run.
 
 A time-window definition with a custom cron expression, such as one period every six hours, takes no offset field. A schedule rejects unknown fields, so a misspelled field such as `hour_of_dy` fails to load. A named schedule that several jobs share must fit the definition of each of them.
 
@@ -199,7 +201,7 @@ partition_params:
 | `start` | `partition_start` | The start of the key's time window, in ISO 8601 format. Time-window definitions only. |
 | `end` | `partition_end` | The end of the key's time window, in ISO 8601 format. Time-window definitions only. |
 
-A name can be a nested parameter, such as `dates.run_date`. The three names must differ, and an unknown field is rejected. A job entry takes no `partition_params` field.
+A name can be a nested parameter, such as `dates.run_date`. The three names must differ, an empty name is rejected, and an unknown field is rejected. A job entry takes no `partition_params` field.
 
 A Kedro environment can override the block in `conf/<env>/dagster.yml`. The environment's block replaces the base block whole, so a field it does not set takes its default, not the value of the base block.
 

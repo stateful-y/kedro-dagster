@@ -12,6 +12,7 @@ node execution so that existing Kedro projects behave the same when executed
 via Dagster.
 """
 
+from functools import cached_property
 from logging import getLogger
 from typing import TYPE_CHECKING, Any
 
@@ -120,8 +121,8 @@ class NodeTranslator:
         self._env = env
         self._mlflow_config = mlflow_config
         self._partition_plan = partition_plan
-        # Outputs of asset graph nodes that no node of the same graph reads (see `_unread_outputs_of`).
-        self._unread_outputs: set[str] = set()
+        # Op definition of each node, by op name. `create_op` fills it.
+        self._named_ops: dict[str, dg.OpDefinition] = {}
 
     def _get_node_parameters_config(self, node: "Node") -> dg.Config:
         """Generate a Dagster Config model mirroring Kedro node parameters.
@@ -271,7 +272,8 @@ class NodeTranslator:
 
         The op wires inputs/outputs to Dagster assets and propagates Kedro
         node hooks. A job run with a partition key runs the op once, for
-        that key.
+        that key. The op definition of a node is created once: a later call
+        returns the same definition, which `create_asset` uses too.
 
         The op fails when its run did not fire the Kedro pipeline hooks. See
         `kedro_dagster.execution.with_kedro_hooks`.
@@ -293,8 +295,12 @@ class NodeTranslator:
         `kedro_dagster.pipelines.PipelineTranslator.translate_pipeline` :
             Consumes the ops produced here.
         """
-        LOGGER.debug(f"Creating op for node '{node.name}'")
         op_name = format_node_name(node.name)
+        if op_name in self._named_ops:
+            return self._named_ops[op_name]
+
+        LOGGER.debug(f"Creating op for node '{node.name}'")
+        plan = self._plan()
 
         ins: dict[str, dg.In] = {}
         for dataset_name in node.inputs:
@@ -370,11 +376,8 @@ class NodeTranslator:
             inputs = {unformat_asset_name(in_asset_name): in_asset for in_asset_name, in_asset in inputs.items()}
 
             # In a run with a key, the partition parameters receive the run's key and window.
-            if self._partition_plan is not None:
-                values = partition_param_values(
-                    context, self._partition_plan.partition_params, self._partition_plan.grouping.groups.get(node.name)
-                )
-                inputs = replace_partition_params(inputs, values)
+            values = partition_param_values(context, plan.partition_params, plan.grouping.groups.get(node.name))
+            inputs = replace_partition_params(inputs, values)
 
             mlflow_metadata = None
             if hasattr(context.resources, "mlflow"):
@@ -488,7 +491,18 @@ class NodeTranslator:
 
             return None
 
+        self._named_ops[op_name] = node_graph_op
         return node_graph_op
+
+    @cached_property
+    def _nodes(self) -> dict[str, "Node"]:
+        """Nodes of the translated pipelines, by name."""
+        return {node.name: node for node in sum(self._pipelines, start=Pipeline([])).nodes}
+
+    @cached_property
+    def _unread_outputs(self) -> set[str]:
+        """Outputs of asset graph nodes that no node of the same graph reads (see `_unread_outputs_of`)."""
+        return {dataset for asset_plan in self._plan().assets for dataset in self._unread_outputs_of(asset_plan)}
 
     def _plan(self) -> "PartitionPlan":
         """Return the partition plan, computed over the translated pipelines when none was given."""
@@ -611,15 +625,18 @@ class NodeTranslator:
     def create_asset(self, asset_plan: "AssetPlan") -> dg.AssetsDefinition:
         """Create the graph-backed asset of a linked set of nodes, or of linked sets merged.
 
-        The graph holds the op of each node of the set, the same op definitions as the
-        job graphs. The asset has one output per persisted dataset that the set writes,
-        and one input per persisted dataset that the set reads and does not write.
-        Datasets that are not persisted pass between the ops inside the graph. Each
+        The graph holds the ops of the nodes that write a persisted dataset and of the
+        nodes that feed them, the same op definitions as the job graphs. A node of the
+        set that feeds no persisted dataset is left out of the graph and runs only in
+        the jobs that select it. The asset has one output per persisted dataset that
+        the set writes, and one input per persisted dataset that the graph reads and
+        does not write. Datasets that are not persisted pass between the ops inside the graph. Each
         output has as parents the persisted datasets that its node reads, directly or
         through datasets inside the set that are not persisted. The asset cannot be
-        subset, so Dagster runs every node of the set together. When every node of
-        the set opts in to range runs, a backfill of the asset runs up to the
-        smallest maximum of its nodes in one run. Otherwise it runs one key per run.
+        subset, so Dagster runs every node of the graph together. When the asset is
+        partitioned and every node of the graph opts in to range runs, a backfill of
+        the asset runs up to the smallest maximum of these nodes in one run. Otherwise
+        it runs one key per run. Nodes left out of the graph do not count.
 
         Parameters
         ----------
@@ -664,7 +681,7 @@ class NodeTranslator:
             """Call the op of each node in order, and map the persisted outputs to the outputs of the graph."""
             handles = dict(inputs)
             for node in nodes:
-                op = self._named_ops[format_node_name(node.name)]
+                op = self.create_op(node)
                 res = op(**{name: handles[name] for name in op.ins if name in handles})
                 handles |= _get_op_outputs(res)
             return {format_dataset_name(dataset): handles[format_dataset_name(dataset)] for dataset in graph_outputs}
@@ -748,9 +765,11 @@ class NodeTranslator:
             - ops map op names, the node names in Dagster's naming, to the op
               definition of each node;
             - assets map the graph name of each linked set (for example
-              ``clean_set``) to its graph-backed asset, and the dataset name
+              ``clean_set``) to its graph-backed asset, and the Dagster name
               of each persisted dataset that no translated node writes to its
-              ``AssetSpec``.
+              ``AssetSpec``. The Dagster name is the dataset name with each
+              character that is not a letter, a digit or an underscore, such
+              as a dot, replaced by ``__``.
 
         See Also
         --------
@@ -762,7 +781,6 @@ class NodeTranslator:
         LOGGER.info("Translating Kedro nodes to Dagster ops and assets...")
         plan = self._plan()
         default_pipeline: Pipeline = sum(self._pipelines, start=Pipeline([]))
-        self._nodes = {node.name: node for node in default_pipeline.nodes}
 
         named_assets: dict[str, dg.AssetSpec | dg.AssetsDefinition] = {}
         for dataset_name in default_pipeline.inputs():
@@ -770,22 +788,11 @@ class NodeTranslator:
                 LOGGER.debug(f"Creating asset spec for '{dataset_name}'...")
                 named_assets[format_dataset_name(dataset_name)] = self.create_asset_spec(dataset_name)
 
-        asset_plans = [
-            asset_plan
-            for asset_plan in plan.assets
-            # A set that writes no persisted dataset has nothing to materialize.
-            if any(dataset in plan.persisted for name in asset_plan.nodes for dataset in self._nodes[name].outputs)
-        ]
-        self._unread_outputs = {
-            dataset for asset_plan in asset_plans for dataset in self._unread_outputs_of(asset_plan)
-        }
-
-        self._named_ops: dict[str, dg.OpDefinition] = {}
         for pipeline_node in default_pipeline.nodes:
             LOGGER.debug(f"Processing node '{pipeline_node.name}'...")
-            self._named_ops[format_node_name(pipeline_node.name)] = self.create_op(pipeline_node)
+            self.create_op(pipeline_node)
 
-        for asset_plan in asset_plans:
+        for asset_plan in plan.assets:
             named_assets[asset_plan.graph_name] = self.create_asset(asset_plan)
 
         LOGGER.debug(f"Translated {len(self._named_ops)} op(s) and {len(named_assets)} asset(s)")

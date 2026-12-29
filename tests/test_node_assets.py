@@ -142,6 +142,7 @@ class TestLinkedSets:
         assert isinstance(clean_set, dg.AssetsDefinition)
         assert set(clean_set.keys) == {_key(lineage_project, "cleaned"), _key(lineage_project, "stats_report")}
         assert isinstance(lineage.named_assets["raw_a"], dg.AssetSpec)
+        assert lineage.named_assets["raw_a"].group_name == "external"
 
     def test_in_memory_dataset_is_not_an_asset(self, lineage, lineage_project):
         keys = {spec.key for asset in lineage.named_assets.values() for spec in _specs(asset)}
@@ -317,6 +318,17 @@ class TestPartitionedAssets:
         publish = location.named_assets["publish_set"]
         assert _key(options, "sales_checked") in publish.asset_deps[_key(options, "published_sales")]
         assert {node.name for node in location.named_jobs["publish_only"].graph.node_defs} == {"publish"}
+
+    def test_input_read_next_to_a_marker_takes_the_group_of_its_reader(self, project_scenario_factory, mocker):
+        # A scenario project has no pipeline module, so every node would get the group `__none__`.
+        mocker.patch("kedro_dagster.nodes._get_node_group_name", side_effect=lambda node: f"group_of_{node.name}")
+        dagster = {"jobs": {"publish_only": {"pipeline": {"pipeline_name": "sales", "node_names": ["publish"]}}}}
+        options = _scenario(project_scenario_factory, "nothing_marker", "marker-group", dagster_update=dagster)
+        location = _load(options)
+        # No translated node writes `clean_sales`, which `publish` reads next to the marker `sales_checked`.
+        clean_sales = location.named_assets["clean_sales"]
+        assert isinstance(clean_sales, dg.AssetSpec)
+        assert clean_sales.group_name == "group_of_publish"
 
     def test_writer_of_all_keys_has_an_unpartitioned_asset(self, project_scenario_factory):
         registry = (PARTITION_SCENARIOS / "writer_of_all_keys" / "pipeline_registry.py").read_text(encoding="utf-8")

@@ -15,7 +15,8 @@ See Also
 import base64
 import json
 import pickle
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Iterable, Mapping, Sequence
 from logging import getLogger
 from os import PathLike
 from pathlib import PurePosixPath, PureWindowsPath
@@ -50,6 +51,8 @@ if TYPE_CHECKING:
     from kedro_dagster._partitions import PartitionPlan
 
 LOGGER = getLogger(__name__)
+
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def _json_safe(value: Any) -> Any:
@@ -181,14 +184,41 @@ def _get_dataset_preview_metadata(dataset: "AbstractDataset") -> dict[str, dg.Me
 
 
 def _format_partition_keys(keys: list[str]) -> str:
-    """Join partition keys in single quotes, or return `no key` when there are none."""
-    return ", ".join(f"'{key}'" for key in keys) if keys else "no key"
+    """Join partition keys in single quotes with control characters escaped, or return `no key` when there are none."""
+    escaped = [_CONTROL_CHARACTER.sub(lambda match: repr(match[0])[1:-1], key) for key in keys]
+    return ", ".join(f"'{key}'" for key in escaped) if escaped else "no key"
+
+
+def _order_keys(keys: Iterable[str], partitions_def: dg.PartitionsDefinition) -> list[str]:
+    """Return the keys that Dagster resolved for an asset, in an order that is the same in every process.
+
+    Dagster returns the keys of a time-window definition in order, and the keys of another
+    definition as a set. Static keys get the order of the definition, and dynamic keys the
+    alphabetical order.
+    """
+    if isinstance(partitions_def, dg.TimeWindowPartitionsDefinition):
+        return list(keys)
+    static_keys = (
+        partitions_def.get_partition_keys() if isinstance(partitions_def, dg.StaticPartitionsDefinition) else []
+    )
+    ranks = {key: rank for rank, key in enumerate(static_keys)}
+    return sorted(keys, key=lambda key: (ranks.get(key, len(ranks)), key))
 
 
 def _is_outside_dataset_path(key: str) -> bool:
-    """Whether a partition key is an absolute path or has a `..` segment, so that it leads outside the dataset path."""
+    """Whether a partition key can lead outside the dataset path.
+
+    Such a key is an absolute path, has a `..` segment, or contains a control character.
+    The URL parser that reads a dataset path with a protocol removes tabs and newlines, so
+    a segment made of two dots and a tab becomes `..` after this check.
+    """
     path = key.replace("\\", "/")
-    return path.startswith("/") or bool(PureWindowsPath(key).drive) or ".." in path.split("/")
+    return (
+        path.startswith("/")
+        or PureWindowsPath(key).is_absolute()
+        or ".." in path.split("/")
+        or _CONTROL_CHARACTER.search(key) is not None
+    )
 
 
 def _describe_run_keys(keys: list[str]) -> str:
@@ -219,7 +249,9 @@ class _DatasetAccess:
     In a run with a partition key, a `DagsterPartitionedDataset` is read for the keys that
     the resolved mapping selects and written for the run key only. In a range run, it is
     read for the union of the selections of the keys of the range and written for exactly
-    those keys. Every other access loads or saves the whole dataset.
+    those keys. An op that is not a Kedro node, such as a hand-written `@dg.asset`, reads
+    and writes the keys that Dagster resolves from its own asset. Every other access loads
+    or saves the whole dataset.
     """
 
     def __init__(
@@ -254,9 +286,15 @@ class _DatasetAccess:
 
         A run with a key covers that key. A range run covers every key of its
         range, which the step context of the run gives, expanded with the
-        definition of the node's group.
+        definition of the node's group. For an op that is not a Kedro node, the
+        keys are those that Dagster resolves for the output from the op's own
+        asset, and `None` when the output has no asset partitions.
         """
-        group_def = self.groups.get(node.name) if node is not None else None
+        if node is None:
+            if isinstance(context, dg.OutputContext) and context.has_asset_partitions:
+                return _order_keys(context.asset_partition_keys, context.asset_partitions_def)
+            return None
+        group_def = self.groups.get(node.name)
         if group_def is None:
             return None
         if context.has_partition_key:
@@ -268,12 +306,13 @@ class _DatasetAccess:
 
     def load(self, context: dg.InputContext, node: "Node | None") -> Any:
         """Load the partitions that the run's keys need, or every stored partition in a run with no key."""
+        if node is None:
+            return self._load_for_op(context)
         dataset, upstream_def = self.dataset, self.partitions_def
         keys = self.run_keys(context, node)
-        group_def = self.groups.get(node.name) if node is not None else None
+        group_def = self.groups.get(node.name)
         if (
-            node is None
-            or keys is None
+            keys is None
             or group_def is None
             or upstream_def is None
             or not isinstance(dataset, DagsterPartitionedDataset)
@@ -306,13 +345,57 @@ class _DatasetAccess:
                 )
         return dataset.load_partitions([key for key in selection.expected if key not in missing])
 
+    def _load_for_op(self, context: dg.InputContext) -> Any:
+        """Load the partitions that an op that is not a Kedro node needs.
+
+        Dagster resolves the keys from the op's own asset, with the partition mapping
+        declared on its `AssetIn`. The op reads every stored partition when it belongs to
+        no asset, or when its asset has no partition definition. Dagster reports keys of
+        the dataset's definition for such an input too, so they are not used. The op also
+        reads every stored partition when the asset of the dataset has no partition
+        definition, because a node that runs with no key writes it: Dagster then resolves
+        no keys, and no partition is reported as missing.
+        """
+        dataset = self.dataset
+        if not isinstance(dataset, DagsterPartitionedDataset) or not context.has_asset_partitions:
+            return dataset.load()
+        try:
+            asset = context.step_context.assets_def
+        except dg.DagsterInvariantViolationError:  # A context built outside a run.
+            asset = None
+        if asset is None or asset.partitions_def is None:
+            return dataset.load()
+
+        keys = _order_keys(context.asset_partition_keys, context.asset_partitions_def)
+        self._check_key_paths(keys)
+        missing = dataset.missing_partitions(keys)
+        if not dataset.allow_missing_partitions:
+            if missing:
+                raise ValueError(
+                    f"Op '{context.op_def.name}' reads {len(keys)} partition(s) of '{self.dataset_name}', and "
+                    f"{len(missing)} of them are missing: {_format_partition_keys(missing)}. Write these partitions "
+                    f"first, or set `allow_missing_partitions: true` in the catalog entry of '{self.dataset_name}' to "
+                    "read only the partitions that exist."
+                )
+            mapping = asset.get_partition_mapping_for_dep(context.asset_key)
+            if not keys and isinstance(mapping, dg.IdentityPartitionMapping | dg.StaticPartitionMapping):
+                raise ValueError(
+                    f"Op '{context.op_def.name}' reads no partition of '{self.dataset_name}': the partition mapping "
+                    "of its asset selects none. Map the key in the `partition_mapping` of the `AssetIn`, or set "
+                    f"`allow_missing_partitions: true` in the catalog entry of '{self.dataset_name}'."
+                )
+        return dataset.load_partitions([key for key in keys if key not in missing])
+
     def save(self, context: dg.OutputContext, node: "Node | None", obj: Any) -> None:
         """Save the partitions that the node returned, after checking them against the run's keys.
 
-        A keyed or range run writes exactly its keys. A run with no key writes every
-        returned key that its static or time-window definition holds, or any key of a
-        dynamic definition. In every run, a key that would be stored outside the
-        dataset path is rejected before any partition is written.
+        A keyed or range run fails unless the node returned exactly its keys. A run
+        with no key, and a keyed or range run of an op that is not a Kedro node,
+        fail when the node or op returned a key that the static or time-window
+        definition of the dataset lacks. Such an op can have a partition
+        definition of its own. A dynamic definition accepts any key. Every run fails on a key that is not a string, or that can be
+        stored outside the dataset path. A run that fails one of these checks
+        writes no partition.
         """
         keys = self.run_keys(context, node)
         if not isinstance(self.dataset, DagsterPartitionedDataset):
@@ -320,43 +403,56 @@ class _DatasetAccess:
             self._record_materializations(context, keys, [])
             return
         written = list(obj) if isinstance(obj, dict) else []
-        node_name = node.name if node else context.op_def.name
+        writer = f"Node '{node.name}'" if node else f"Op '{context.op_def.name}'"
+        self._check_key_types(writer, written, keys)
         self._check_key_paths(written)
         if keys is not None:
             if not isinstance(obj, dict) or set(written) != set(keys):
                 if len(keys) == 1:
                     raise ValueError(
-                        f"Node '{node_name}' returned the keys {_format_partition_keys(written)} for "
+                        f"{writer} returned the keys {_format_partition_keys(written)} for "
                         f"'{self.dataset_name}', but the run for the key {_format_partition_keys(keys)} writes exactly "
                         "that key. Return a dictionary whose only key is the run key."
                     )
                 absent = [key for key in keys if key not in written]
                 extra = [key for key in written if key not in keys]
                 raise ValueError(
-                    f"Node '{node_name}' returned {len(written)} keys for '{self.dataset_name}', but the run "
+                    f"{writer} returned {len(written)} keys for '{self.dataset_name}', but the run "
                     f"for {_describe_run_keys(keys)} writes exactly those keys. Missing: "
                     f"{_format_partition_keys(absent)}. Not in the range: {_format_partition_keys(extra)}. Return a "
                     "dictionary with one entry per key of the range."
                 )
+            if node is None:
+                self._check_definition_keys(writer, written)
             self.dataset.save_partitions(obj)
         else:
-            self._check_definition_keys(node_name, written)
+            self._check_definition_keys(writer, written)
             self.dataset.save(obj)
             self._register_dynamic_keys(context, written)
         self._record_materializations(context, keys, written)
 
+    def _check_key_types(self, writer: str, written: list[Any], keys: list[str] | None) -> None:
+        """Raise an error when a node returned partition keys that are not strings, such as dates."""
+        invalid = [repr(key) for key in written if not isinstance(key, str)]
+        if invalid:
+            expected = f" The run writes {_describe_run_keys(keys)}." if keys else ""
+            raise ValueError(
+                f"{writer} returned partition keys that are not strings for '{self.dataset_name}': "
+                f"{', '.join(invalid)}.{expected} Return a dictionary whose keys are strings."
+            )
+
     def _check_key_paths(self, keys: list[str]) -> None:
-        """Raise an error when a partition key would be stored outside the dataset path."""
+        """Raise an error when a partition key can be stored outside the dataset path."""
         outside = [key for key in keys if _is_outside_dataset_path(key)]
         if outside:
             raise ValueError(
-                f"The partition keys {_format_partition_keys(outside)} of '{self.dataset_name}' are absolute paths or "
-                "have a '..' segment, so they would be stored outside the dataset path. Use keys that name a location "
-                "under the path."
+                f"The partition keys {_format_partition_keys(outside)} of '{self.dataset_name}' are absolute paths, "
+                "have a '..' segment or contain a control character such as a tab, so they can be stored outside the "
+                "dataset path. Use keys that name a location under the path."
             )
 
-    def _check_definition_keys(self, node_name: str, keys: list[str]) -> None:
-        """Raise an error when a run with no key returned keys that its static or time-window definition lacks.
+    def _check_definition_keys(self, writer: str, keys: list[str]) -> None:
+        """Raise an error when a writer returned keys that the static or time-window definition of the dataset lacks.
 
         A time-window definition holds the key of a period only once the period has
         ended. A dynamic definition is not checked: the run registers its new keys.
@@ -366,7 +462,7 @@ class _DatasetAccess:
         invalid = [key for key in keys if not self.partitions_def.has_partition_key(key)]
         if invalid:
             raise ValueError(
-                f"Node '{node_name}' returned the keys {_format_partition_keys(invalid)} for '{self.dataset_name}', "
+                f"{writer} returned the keys {_format_partition_keys(invalid)} for '{self.dataset_name}', "
                 f"which are not keys of its partition definition "
                 f"({describe_partitions_definition(self.partitions_def)}). Return only keys of the definition."
             )

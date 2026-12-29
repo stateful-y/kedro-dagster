@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 import dagster as dg
 import pytest
-from kedro.io import AbstractDataset, DataCatalog
+from kedro.io import AbstractDataset, DataCatalog, DatasetError
 from kedro.pipeline import node, pipeline
 
 from kedro_dagster._partitions import (
@@ -431,6 +431,11 @@ class TestResolveUpstreamKeys:
         mapping = dg.TimeWindowPartitionMapping(start_offset=-1, end_offset=-1)
         assert _keys(_daily_def(), _daily_def(), mapping, ["2024-06-05"]) == (["2024-06-04"], [])
 
+    def test_start_and_end_offsets_that_differ(self):
+        mapping = dg.TimeWindowPartitionMapping(start_offset=-2, end_offset=0)
+        expected = ["2024-06-03", "2024-06-04", "2024-06-05"]
+        assert _keys(_daily_def(), _daily_def(), mapping, ["2024-06-05"]) == (expected, [])
+
     def test_first_key_with_an_offset_of_minus_one_day(self):
         mapping = dg.TimeWindowPartitionMapping(start_offset=-1, end_offset=-1)
         assert _keys(_daily_def(), _daily_def(), mapping, ["2024-06-01"]) == ([], [])
@@ -520,6 +525,12 @@ class TestResolveUpstreamKeys:
         result = _keys(partitions_def, partitions_def, None, ["a.csv", "b.csv"], instance=instance)
         assert result == (["a.csv"], ["b.csv"])
 
+    def test_static_mapping_returns_the_keys_in_the_order_of_the_upstream_definition(self):
+        upstream_keys = [f"u{(n * 7) % 20}" for n in range(20)]
+        mapping = dg.StaticPartitionMapping(dict.fromkeys(sorted(upstream_keys), "d"))
+        upstream_def = dg.StaticPartitionsDefinition(upstream_keys)
+        assert _keys(dg.StaticPartitionsDefinition(["d"]), upstream_def, mapping, ["d"]) == (upstream_keys, [])
+
     def test_no_default_mapping(self):
         with pytest.raises(ValueError, match="No partition mapping applies"):
             _keys(dg.StaticPartitionsDefinition(["a"]), dg.StaticPartitionsDefinition(["b"]), None, ["a"])
@@ -602,8 +613,33 @@ class TestPlanPartitions:
                 raw=_partitioned(DAILY, {"a": IDENTITY, "b": OFFSET}), a=_partitioned(DAILY), b=_partitioned(DAILY)
             ),
         )
-        for text in ("'first'", "'second'", "'raw'", "IdentityPartitionMapping", "start_offset=-1"):
+        daily = describe_partitions_definition(_daily())
+        for text in (
+            "Nodes 'first' and 'second' are built into one asset ('first_set')",
+            f"runs per key of {daily}",
+            f"read 'raw' ({daily})",
+            "IdentityPartitionMapping for 'first', which writes 'a', and ",
+            "start_offset=-1, end_offset=-1) for 'second', which writes 'b'. ",
+        ):
             assert text in message
+
+    def test_two_mappings_for_a_dataset_that_the_asset_writes(self):
+        """The dataset is not an input of the asset, so each node keeps its own mapping."""
+        plan = _plan(
+            [
+                node(_identity, "params:partition_key", ["raw", "m"], name="fetch"),
+                node(_identity, ["raw", "m"], "a", name="first"),
+                node(_identity, ["raw", "m"], "b", name="second"),
+            ],
+            _catalog(
+                raw=_partitioned(DAILY, {"a": IDENTITY, "b": OFFSET}), a=_partitioned(DAILY), b=_partitioned(DAILY)
+            ),
+        )
+        assert len(plan.assets) == 1
+        assert plan.mappings == {
+            ("first", "raw"): dg.IdentityPartitionMapping(),
+            ("second", "raw"): dg.TimeWindowPartitionMapping(start_offset=-1, end_offset=-1),
+        }
 
     def test_time_window_mapping_between_static_definitions(self):
         message = _plan_error(
@@ -622,16 +658,34 @@ class TestPlanPartitions:
         for text in ("'agg'", "'raw'", "Weekly", "Europe/Paris", "UTC"):
             assert text in message
 
-    def test_static_mapping_with_an_unknown_key(self):
-        mapping = {
-            "type": "StaticPartitionMapping",
-            "downstream_partition_keys_by_upstream_partition_key": {"a": "eu", "z": "us"},
-        }
+    @pytest.mark.parametrize(
+        ("keys", "unknown"),
+        [
+            ({"a": "eu", "z": "us"}, "do not exist: 'z' in 'raw'."),
+            ({"a": "eu", "b": ["us", "fr", "de"]}, "do not exist: 'de', 'fr' in the definition of 'clean'."),
+            ({"a": "eu", "z": "fr"}, "do not exist: 'z' in 'raw', 'fr' in the definition of 'clean'."),
+        ],
+        ids=["upstream", "downstream", "both"],
+    )
+    def test_static_mapping_with_an_unknown_key(self, keys, unknown):
+        mapping = {"type": "StaticPartitionMapping", "downstream_partition_keys_by_upstream_partition_key": keys}
         message = _plan_error(
             [node(_identity, "raw", "cleaned", name="clean")],
             _catalog(raw=_partitioned(STATIC_AB, {"cleaned": mapping}), cleaned=_partitioned(STATIC)),
         )
-        for text in ("'clean'", "'raw'", "static 'eu', 'us'", "'z'"):
+        for text in ("'clean'", "'raw'", "static 'eu', 'us'", unknown):
+            assert text in message
+
+    def test_static_mapping_between_two_daily_definitions(self):
+        mapping = {
+            "type": "StaticPartitionMapping",
+            "downstream_partition_keys_by_upstream_partition_key": {"2024-01-01": "2024-01-02"},
+        }
+        message = _plan_error(
+            [node(_identity, "raw", "cleaned", name="clean")],
+            _catalog(raw=_partitioned(DAILY, {"cleaned": mapping}), cleaned=_partitioned(DAILY)),
+        )
+        for text in ("'clean'", "'raw'", "'cleaned'", "Daily", "StaticPartitionMapping, which needs two static"):
             assert text in message
 
     def test_identity_between_two_different_time_window_definitions(self):
@@ -668,6 +722,16 @@ class TestPlanPartitions:
         for text in ("'clean'", "'raw'", "static 'a', 'b', 'c'", "'c'", "allow_missing_partitions"):
             assert text in message
 
+    def test_every_static_key_that_selects_no_upstream_key_is_named(self):
+        message = _plan_error(
+            [node(_identity, "raw", "cleaned", name="clean")],
+            _catalog(
+                raw=_partitioned({**STATIC_AB, "partition_keys": ["b"]}, {"cleaned": IDENTITY}),
+                cleaned=_partitioned(STATIC_ABC),
+            ),
+        )
+        assert "The keys 'a', 'c' select no key of 'raw'." in message
+
     def test_static_key_that_selects_no_upstream_key_with_missing_partitions_allowed(self):
         catalog = _catalog(
             raw=_partitioned(STATIC_AB, {"cleaned": IDENTITY}, allow_missing_partitions=True),
@@ -699,6 +763,43 @@ class TestPlanPartitions:
         )
         assert "'clean_set'" in message
         assert "'clean'" in message
+
+    @pytest.mark.parametrize("dataset", ["eu__train_set", "eu.train_set"])
+    def test_graph_named_like_a_dataset_that_no_translated_node_writes(self, dataset):
+        catalog = _catalog(**{dataset: CSVDataset(), "model": CSVDataset()})
+        message = _plan_error([node(_identity, dataset, "model", name="eu.train")], catalog)
+        for text in ("'eu.train'", "graph named 'eu__train_set'", f"dataset '{dataset}'"):
+            assert text in message
+
+    def test_graph_named_like_a_dataset_that_a_pipeline_that_is_not_translated_writes(self):
+        nodes = [
+            node(_identity, "archive", "train_set", name="prepare"),
+            node(_identity, "train_set", "model", name="train"),
+        ]
+        catalog = _catalog(archive=CSVDataset(), train_set=CSVDataset(), model=CSVDataset())
+        message = _plan_error(nodes, catalog, jobs={}, translated=["train"])
+        assert "dataset 'train_set'" in message
+
+    def test_graph_named_like_a_dataset_that_a_translated_node_writes(self):
+        """That dataset is an output of an asset, not a specification, so the names do not clash."""
+        catalog = _catalog(raw=CSVDataset(), train_set=CSVDataset())
+        plan = _plan([node(_identity, "raw", "train_set", name="train")], catalog)
+        assert [asset.graph_name for asset in plan.assets] == ["train_set"]
+
+    def test_set_with_no_asset_has_no_plan_and_no_name_check(self):
+        nodes = [
+            node(_identity, "notify_set", "m", name="notify"),
+            node(_identity, "m", None, name="notify_set"),
+        ]
+        plan = _plan(nodes, _catalog(notify_set=CSVDataset()))
+        assert plan.assets == ()
+
+    def test_set_with_no_asset_keeps_its_mappings(self):
+        plan = _plan(
+            [node(_identity, ["raw", "params:partition_key"], None, name="send")], _catalog(raw=_partitioned(DAILY))
+        )
+        assert plan.assets == ()
+        assert plan.mappings == {("send", "raw"): dg.IdentityPartitionMapping()}
 
     def test_sets_whose_assets_depend_on_each_other_are_merged(self):
         nodes = [
@@ -777,6 +878,79 @@ class TestPlanPartitions:
         message = _plan_error(nodes, catalog, jobs={"logs": pipeline([nodes[1]])})
         for text in ("Job 'logs'", "holds 'log_stats'", "not 'clean'"):
             assert text in message
+
+
+_PARTITIONED_CONFIG = {
+    "type": "kedro_dagster.DagsterPartitionedDataset",
+    "path": "data/archive",
+    "dataset": {"type": "pandas.CSVDataset"},
+}
+
+
+class TestEntryThatCannotBeBuilt:
+    """A broken catalog entry fails loading when a translated node uses it, and otherwise logs a warning."""
+
+    BROKEN = pytest.mark.parametrize(
+        ("config", "error", "reason"),
+        [
+            ({"type": "pandas.CSVDataset", "filepath": "a.csv", "save_ags": {}}, DatasetError, "save_ags"),
+            ({"type": "pandas.CSVDatset", "filepath": "a.csv"}, DatasetError, "CSVDatset"),
+            (
+                {**_PARTITIONED_CONFIG, "partition": {"type": "dagster.MultiPartitionsDefinition"}},
+                DatasetError,
+                "Supported kinds",
+            ),
+            (
+                {
+                    **_PARTITIONED_CONFIG,
+                    "partition": {"type": "dagster.DailyPartitionsDefinition", "start_dte": "2024-01-01"},
+                },
+                ValueError,
+                "start_dte",
+            ),
+            (
+                {
+                    **_PARTITIONED_CONFIG,
+                    "partition": STATIC,
+                    "partition_mapping": {"copy": {"type": "dagster.TimeWindowPartitionMapping", "start_ofset": -1}},
+                },
+                ValueError,
+                "start_ofset",
+            ),
+        ],
+        ids=["argument", "class", "definition-kind", "definition-argument", "mapping-argument"],
+    )
+    NODES = (
+        node(_identity, "raw", "archive", name="export"),
+        node(_identity, "archive", "copy", name="publish"),
+        node(_identity, "raw", "report", name="summarize"),
+    )
+
+    @staticmethod
+    def _catalog(config):
+        csv = {"type": "pandas.CSVDataset", "filepath": "a.csv"}
+        return DataCatalog.from_config({"raw": csv, "copy": csv, "report": csv, "archive": config})
+
+    @BROKEN
+    @pytest.mark.parametrize("translated", ["export", "publish"], ids=["writer", "reader"])
+    def test_translated_node_uses_it(self, config, error, reason, translated):
+        with pytest.raises(error) as excinfo:
+            _plan(self.NODES, self._catalog(config), jobs={}, translated=[translated])
+        assert "ataset 'archive'" in str(excinfo.value)
+        assert reason in str(excinfo.value)
+
+    @BROKEN
+    def test_only_nodes_that_are_not_translated_use_it(self, config, error, reason, caplog):
+        with caplog.at_level("WARNING", logger="kedro_dagster._partitions"):
+            plan = _plan(self.NODES, self._catalog(config), jobs={}, translated=["summarize"])
+        messages = [record.getMessage() for record in caplog.records if record.name == "kedro_dagster._partitions"]
+        assert len(messages) == 1
+        for text in ("'archive'", "'export', 'publish'", reason):
+            assert text in messages[0]
+        assert frozenset({"export"}) in plan.grouping.linked_sets
+        assert frozenset({"publish"}) in plan.grouping.linked_sets
+        assert "archive" in plan.persisted
+        assert plan.grouping.groups["export"] is None
 
 
 RANGE = "kedro_dagster.range"

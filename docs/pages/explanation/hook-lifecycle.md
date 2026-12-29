@@ -80,7 +80,8 @@ automation materializes kedro-dagster assets through the same wrapped
 executor, and fires the same hooks as a job run. The wrapper reads the
 selected Kedro nodes from the steps of the run and builds the Kedro pipeline
 from them. `run_params["node_names"]` lists these nodes, and the pipeline name
-entry names the registered pipelines that hold them. A step of an asset that
+entry names, for each of them, the first registered pipeline other than
+`__default__` that holds it, or `__default__` when there is none. A step of an asset that
 kedro-dagster did not build, such as a hand-written `@dg.asset` in the same
 selection, runs with no node hook. A run that selects no kedro-dagster asset
 fires no Kedro hook.
@@ -123,9 +124,16 @@ and these entries:
 [Pipeline hook run_params](../reference/hooks.md#pipeline-hook-run_params)
 gives the type and the value of each entry in each kind of run.
 
-`run_id` is the Kedro session id created when the code location loads. All
-runs of the code location share it, including the concurrent runs of a
-backfill, and the node hooks receive the same value.
+`run_id` is the id of the Kedro session that the process creates when it loads
+the code location. The process of each run loads it again, so each run has its
+own `run_id`, and the runs of a backfill have different ones. Runs started with
+`kedro_dagster.execute_in_process` or `kedro_dagster.materialize` run in the
+calling process, so they share the `run_id` of that process. The runs of a
+backfill share the entry `dagster_backfill_id`. Node hooks receive the
+`run_id` of the process that executes the step: with an executor that runs
+each step in its own process, such as the multiprocess executor, it differs
+from the `run_id` of the pipeline hooks. Use `dagster_run_id` to identify a
+run.
 
 ### Launches Rejected Before the Pipeline Starts
 

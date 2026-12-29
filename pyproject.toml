@@ -23,11 +23,12 @@ classifiers = [
 dependencies = [
     "kedro>=1.0.0",
     "kedro-datasets>=8.0.0",
-    "dagster>=1.10,<2.0",
+    # 1.10.20 is the first release with `ScheduleDefinition.with_attributes`, and 1.10.19 the first
+    # with `Definitions.resolve_asset_graph`. kedro-dagster calls both.
+    "dagster>=1.10.20,<2.0",
     "dagster-webserver",
     "dagster-dg-cli",
     "pydantic>=2.0.0",
-    "cachetools>=4.1",
 ]
 
 # [ADDITION] project-specific optional dependency

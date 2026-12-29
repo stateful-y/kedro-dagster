@@ -4,7 +4,7 @@ from kedro.pipeline import Pipeline, node
 
 
 def clean(raw_sales):
-    return raw_sales.dropna()
+    return {key: load().dropna() for key, load in raw_sales.items()}
 
 
 def register_pipelines():

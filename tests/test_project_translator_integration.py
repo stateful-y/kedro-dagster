@@ -11,7 +11,6 @@ import pytest
 from kedro.framework.session import KedroSession
 from kedro.framework.startup import bootstrap_project
 
-from kedro_dagster.execution import KedroRuns
 from kedro_dagster.translator import KedroProjectTranslator
 
 
@@ -156,9 +155,7 @@ class TestProjectTranslatorMlflow:
         monkeypatch.setattr(KedroRunTranslator, "__init__", lambda self, *args, **kwargs: None)
         monkeypatch.setattr(KedroRunTranslator, "to_dagster", lambda self, *args, **kwargs: mock_resource)
 
-        monkeypatch.setattr(
-            PipelineTranslator, "__init__", lambda self, *args, **kwargs: setattr(self, "kedro_runs", KedroRuns())
-        )
+        monkeypatch.setattr(PipelineTranslator, "__init__", lambda self, *args, **kwargs: None)
         monkeypatch.setattr(PipelineTranslator, "to_dagster", lambda self: {})
         monkeypatch.setattr(
             KedroProjectTranslator,
@@ -255,9 +252,7 @@ class TestProjectTranslatorMlflow:
         monkeypatch.setattr(KedroRunTranslator, "__init__", lambda self, *args, **kwargs: None)
         monkeypatch.setattr(KedroRunTranslator, "to_dagster", lambda self, *args, **kwargs: mock_resource)
 
-        monkeypatch.setattr(
-            PipelineTranslator, "__init__", lambda self, *args, **kwargs: setattr(self, "kedro_runs", KedroRuns())
-        )
+        monkeypatch.setattr(PipelineTranslator, "__init__", lambda self, *args, **kwargs: None)
         monkeypatch.setattr(PipelineTranslator, "to_dagster", lambda self: {})
         monkeypatch.setattr(
             KedroProjectTranslator,

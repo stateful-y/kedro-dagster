@@ -26,9 +26,10 @@ from dagster._check import CheckError
 from kedro.framework.hooks import hook_impl
 from kedro.framework.session import KedroSession
 from kedro.framework.startup import bootstrap_project
+from kedro.io import DatasetError
 
 from kedro_dagster import materialize
-from kedro_dagster import pipelines as pipelines_module
+from kedro_dagster import translator as translator_module
 from kedro_dagster.config import KedroDagsterConfig
 from kedro_dagster.dagster import ScheduleCreator
 from kedro_dagster.execution import execute_in_process
@@ -68,6 +69,23 @@ def test_scenario_folder_loads(folder, project_scenario_factory):
         declared = yaml.safe_load((folder / "dagster.yml").read_text(encoding="utf-8"))["jobs"]
         # Every job that the folder declares is built.
         assert set(location.named_jobs) == set(declared)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {"catalog": {"raw": {"type": "MemoryDataset"}}},
+        {"dagster": {"jobs": {}}},
+        {"parameters": {}},
+        {"pipeline_registry_py": "def register_pipelines(): ..."},
+    ],
+    ids=lambda field: next(iter(field)),
+)
+def test_scenario_folder_with_another_source_is_rejected(field, project_scenario_factory):
+    """A scenario folder replaces the catalog, the Dagster configuration, the parameters and the registry."""
+    options = KedroProjectOptions(scenario_folder=SCENARIO_FOLDERS[0], **field)
+    with pytest.raises(ValueError, match="A scenario folder replaces"):
+        project_scenario_factory(options, project_name="scenario-folder-with-another-source")
 
 
 def test_scenario_folder_runs_with_mlflow(project_scenario_factory, mlflow_tracking, defs_writer, instance):
@@ -341,19 +359,23 @@ class TestJobPartitions:
         assert partitions["clean"]["clean"] == partitions["both"]["clean"] == dg.DailyPartitionsDefinition("2024-01-01")
         assert partitions["report"]["report"] is partitions["both"]["report"] is None
 
-    def test_rule_8_warning_is_logged(self, project_scenario_factory, mocker):
+    @pytest.mark.parametrize("translate_all", [False, True])
+    @pytest.mark.parametrize("fetch_jobs", [0, 1, 2])
+    def test_rule_8_warning_is_logged_once_for_any_number_of_jobs(
+        self, project_scenario_factory, mocker, fetch_jobs, translate_all
+    ):
         names = ("raw", "cleaned", "scored", "summary", "legacy_in", "legacy_out")
         catalog = {name: _csv(f"data/{name}.csv") for name in names}
         options = _sales_project(
             project_scenario_factory,
-            "job-rule-8-warning",
+            f"job-rule-8-warning-{fetch_jobs}-{translate_all}".lower(),
             catalog,
-            {"fetch": {"pipeline": {"pipeline_name": "legacy"}}},
+            {f"fetch_{index}": {"pipeline": {"pipeline_name": "legacy"}} for index in range(fetch_jobs)},
             legacy_nodes='[node(identity, ["legacy_in", "params:partition_key"], "legacy_out", name="fetch")]',
             parameters={"partition_key": "all"},
         )
-        warning = mocker.spy(pipelines_module.LOGGER, "warning")
-        _load(options)
+        warning = mocker.spy(translator_module.LOGGER, "warning")
+        _load(options, translate_all)
         warnings = [call.args[0] for call in warning.call_args_list if "partition_params" in call.args[0]]
         assert len(warnings) == 1
         assert "'fetch'" in warnings[0]
@@ -381,6 +403,15 @@ class TestPipelinesThatAreNotTranslated:
                 {},
             ),
             (
+                "broken-entry",
+                '[node(identity, "legacy_in", "archive", name="export"), node(identity, "archive", "copy", name="publish")]',
+                {
+                    "archive": _partitioned_entry(
+                        "data/archive", {"type": "dagster.DailyPartitionsDefinition", "start_dte": "2024-01-01"}
+                    )
+                },
+            ),
+            (
                 "range-tag",
                 '[node(identity, "legacy_in", "legacy_out", name="fetch", tags=["kedro_dagster.range"])]',
                 {},
@@ -396,6 +427,27 @@ class TestPipelinesThatAreNotTranslated:
             legacy_nodes=legacy_nodes,
         )
         assert _load(options, translate_all=False).named_jobs["sales"].partitions_def is None
+
+
+@pytest.mark.parametrize(
+    ("case", "summary", "texts"),
+    [
+        ("argument", {**_csv("data/summary.csv"), "save_ags": {}}, ("'summary'", "save_ags")),
+        (
+            "definition-kind",
+            _partitioned_entry("data/summary", {"type": "dagster.MultiPartitionsDefinition"}),
+            ("'summary'", "Supported kinds", "StaticPartitionsDefinition"),
+        ),
+    ],
+)
+def test_broken_entry_of_a_translated_pipeline_fails_loading(project_scenario_factory, case, summary, texts):
+    """The dataset is not treated as in-memory: loading raises the error of its catalog entry."""
+    catalog = {name: _csv(f"data/{name}.csv") for name in ("raw", "cleaned", "scored")}
+    options = _sales_project(project_scenario_factory, f"broken-{case}", {**catalog, "summary": summary}, SALES_JOB)
+    with pytest.raises(DatasetError) as excinfo:
+        _load(options)
+    for text in texts:
+        assert text in str(excinfo.value)
 
 
 FOUND_PIPELINE = """
@@ -737,6 +789,24 @@ class TestKeyedRuns:
         assert run.materializations == [("base/clean_sales", key)]
         assert ("before_dataset_loaded", "raw_sales", "clean") in run.recorder.dataset_calls
         assert ("before_dataset_saved", "clean_sales", "clean") in run.recorder.dataset_calls
+
+    @pytest.mark.parametrize(
+        ("folder", "kind", "key"),
+        [
+            ("static_schedule", "static", "eu"),
+            ("static_per_key", "static", "eu"),
+            ("daily_schedule", "daily", "2024-01-02"),
+            ("weekly_schedule", "daily", "2024-01-07"),
+        ],
+    )
+    def test_job_of_the_schedule_and_static_folders(self, scenario, folder, kind, key):
+        run = scenario(folder, kind)
+        run.write_partitions("data/01_raw/sales", [key])
+        run.run("clean_sales", key)
+
+        assert _files(run.path, "data/02_intermediate/sales") == [f"{key}.csv"]
+        assert run.recorder.inputs == {"clean": {"raw_sales": [key]}}
+        assert run.materializations == [("base/clean_sales", key)]
 
     def test_node_that_returns_two_keys_fails(self, scenario):
         """Task 5.7: a keyed run whose node returns two keys fails, writes no file and records no materialization."""
@@ -1306,7 +1376,7 @@ def register_pipelines():
     return {"__default__": Pipeline([node(report, inputs, "report", name="report")])}
 """,
         )
-        warning = mocker.spy(pipelines_module.LOGGER, "warning")
+        warning = mocker.spy(translator_module.LOGGER, "warning")
         run = scenario("producer_of_one_key", options=options).run("report")
 
         assert run.recorder.inputs == {
@@ -1627,8 +1697,28 @@ class TestSchedulesByDefinition:
         built = _create_schedules(partitions_def, {**schedule, "metadata": {"owner": "data-platform"}})["sales"]
         assert built.metadata == {"owner": dg.MetadataValue.text("data-platform")}
 
-    def test_monthly_job_with_day_of_month(self):
-        assert _create_schedules(MONTHLY, {"day_of_month": 3})["sales"].cron_schedule == "0 0 3 * *"
+    @pytest.mark.parametrize(
+        ("partitions_def", "schedule", "cron_schedule"),
+        [
+            pytest.param(HOURLY, {"minute_of_hour": 15}, "15 * * * *", id="hourly"),
+            pytest.param(DAILY_DEF, {"minute_of_hour": 15, "hour_of_day": 3}, "15 3 * * *", id="daily"),
+            pytest.param(
+                WEEKLY_DEF, {"minute_of_hour": 15, "hour_of_day": 3, "day_of_week": 1}, "15 3 * * 1", id="weekly"
+            ),
+            pytest.param(
+                MONTHLY, {"minute_of_hour": 15, "hour_of_day": 3, "day_of_month": 28}, "15 3 28 * *", id="monthly"
+            ),
+            pytest.param(SIX_HOURS, {}, "0 */6 * * *", id="six-hours"),
+        ],
+    )
+    def test_accepted_offset_fields(self, partitions_def, schedule, cron_schedule):
+        assert _create_schedules(partitions_def, schedule)["sales"].cron_schedule == cron_schedule
+
+    def test_static_job_with_a_time_zone(self):
+        schedule = _create_schedules(STATIC, {"cron_schedule": "0 1 * * *", "execution_timezone": "Europe/Paris"})[
+            "sales"
+        ]
+        assert (schedule.cron_schedule, schedule.execution_timezone) == ("0 1 * * *", "Europe/Paris")
 
     def test_daily_job_with_hour_of_day(self, project_scenario_factory):
         schedule = _scenario_schedule(project_scenario_factory, "daily_schedule")
@@ -2082,6 +2172,7 @@ class TestRangeRuns:
         assert _files(options.project_path, "data/02_intermediate/sales") == []
         assert not (options.project_path / "data" / "08_reporting" / "load_report.csv").exists()
 
+    @pytest.mark.integration
     def test_asset_backfill_runs_at_most_the_maximum_per_run(self, make_range_project, backfill):
         built = make_range_project("range-asset-backfill", max_keys_per_run=7)
         options = built.options
@@ -2097,6 +2188,7 @@ class TestRangeRuns:
         assert ranges == [("2024-03-01", "2024-03-07"), ("2024-03-08", "2024-03-10")]
         assert _files(options.project_path, "data/02_intermediate/sales") == [f"{day}.csv" for day in TEN_DAYS]
 
+    @pytest.mark.integration
     def test_job_backfill_runs_one_key_per_run(self, make_range_project, backfill):
         built = make_range_project("range-job-backfill")
         _write_partitions(built.options.project_path, "data/01_raw/sales", TEN_DAYS[:3])

@@ -50,7 +50,9 @@ class DagsterCodeLocation:
         Graph-backed asset of each linked set of nodes, keyed by its graph
         name (for example ``clean_set``), and the ``AssetSpec`` of each
         persisted dataset that no translated node writes, keyed by the
-        dataset name.
+        Dagster name of the dataset: the dataset name with each character
+        that is not a letter, a digit or an underscore, such as a dot,
+        replaced by ``__``.
     named_resources : dict[str, ResourceDefinition]
         Dictionary of named Dagster resources.
     named_jobs : dict[str, JobDefinition]
@@ -67,8 +69,9 @@ class DagsterCodeLocation:
         Dictionary of named Dagster loggers.
     kedro_runs : KedroRuns
         Kedro data of the jobs and assets of the code location. Pass it to
-        `kedro_dagster.execution.with_kedro_hooks` and
-        `kedro_dagster.execution.execute_in_process`.
+        `kedro_dagster.execution.with_kedro_hooks`,
+        `kedro_dagster.execution.execute_in_process` and
+        `kedro_dagster.execution.materialize`.
 
     See Also
     --------
@@ -218,6 +221,9 @@ class KedroProjectTranslator:
     def create_partition_plan(self, dagster_config: "BaseModel", defined_pipelines: list["Pipeline"]) -> PartitionPlan:
         """Run the load-time partition step over every registered pipeline.
 
+        Each warning of the step is logged once, whether or not a declared job
+        selects its node.
+
         Parameters
         ----------
         dagster_config : BaseModel
@@ -242,7 +248,7 @@ class KedroProjectTranslator:
         translated = {node.name for pipeline in defined_pipelines for node in pipeline.nodes}
         partition_params = dagster_config.partition_params or PartitionParamsOptions()
         range_runs = dagster_config.range_runs or RangeRunsOptions()
-        return plan_partitions(
+        plan = plan_partitions(
             pipeline=registered,
             catalog=self._catalog,
             jobs=self._get_job_pipelines(dagster_config),
@@ -251,6 +257,9 @@ class KedroProjectTranslator:
             max_keys_per_run=range_runs.max_keys_per_run,
             range_nodes={name: options.max_keys_per_run for name, options in range_runs.nodes.items()},
         )
+        for warning in plan.grouping.warnings.values():
+            LOGGER.warning(warning)
+        return plan
 
     def create_memory_io_manager(self, dagster_config: "BaseModel") -> dg.IOManagerDefinition:
         """Build the IO manager of in-memory values from the ``memory_storage`` block.
@@ -301,15 +310,30 @@ class KedroProjectTranslator:
         translate_all : bool, optional
             Whether to translate every registered pipeline or only those
             referenced in the ``dagster.yml`` configuration. With ``True``,
-            the datasets of pipelines that no job refers to are assets that
-            can be launched from the asset page, and their ``written_by``
-            metadata reads ``no declared job``.
+            the persisted datasets written by the nodes that no job selects
+            are assets that can be launched from the asset page, and their
+            ``written_by`` metadata reads ``no declared job``. A raw input of
+            such a pipeline is an ``AssetSpec``, which cannot be launched, and
+            an in-memory dataset is not an asset.
 
         Returns
         -------
         DagsterCodeLocation
             Translated Dagster code location composed of assets, jobs,
             resources, and more.
+
+        Raises
+        ------
+        DatasetError
+            If Kedro cannot build the dataset of a catalog entry that a
+            translated node uses.
+        ValueError
+            If ``dagster.yml`` does not match the configuration model, if the
+            job factories cannot be expanded, if the nodes, jobs and
+            datasets do not pass the checks of the load-time partition step, if
+            ``memory_storage.credentials`` names no usable entry of
+            ``credentials.yml``, if a job names an executor or a logger that is
+            not declared, or if the fields of a schedule do not fit its job.
 
         See Also
         --------

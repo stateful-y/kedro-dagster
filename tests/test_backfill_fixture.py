@@ -63,6 +63,7 @@ def test_asset_backfill_gives_one_successful_run_per_key(backfill, defs_file):
     _assert_one_successful_run_per_key(runs)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "selection", [{}, {"job_name": "daily_job", "asset_keys": ["daily_asset"]}], ids=["neither", "both"]
 )

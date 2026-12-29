@@ -8,7 +8,16 @@ from logging import getLogger
 from typing import TYPE_CHECKING, Annotated, Any, Literal, NamedTuple
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+    model_validator,
+)
+from pydantic_core import PydanticCustomError
 
 from kedro_dagster.constants import DEFAULT_MAX_KEYS_PER_RUN, DEFAULT_PARTITION_PARAMS
 
@@ -939,7 +948,7 @@ class ScheduleOptions(BaseModel):
     partition definition or with a static one needs ``cron_schedule``, and a
     job with a time-window definition takes no ``cron_schedule`` and no
     ``execution_timezone``, and sets the time of its runs with the offset
-    fields.
+    fields. A job with a dynamic definition takes no schedule.
 
     Parameters
     ----------
@@ -960,8 +969,10 @@ class ScheduleOptions(BaseModel):
         Day of the week on which the run starts, from 0 (Sunday) to 6
         (Saturday). Weekly definitions.
     day_of_month : int or None
-        Day of the month on which the run starts, from 1 to 31. Monthly
-        definitions.
+        Day of the month on which the run starts, from 1 to 28. Monthly
+        definitions. A later day is rejected: the schedule would not tick in
+        the months that lack that day, and each tick requests only the newest
+        complete period, so some periods would never run.
     description : str or None
         Optional description of the schedule.
     metadata : dict[str, Any] or None
@@ -992,11 +1003,22 @@ class ScheduleOptions(BaseModel):
     minute_of_hour: int | None = None
     hour_of_day: int | None = None
     day_of_week: int | None = None
-    day_of_month: int | None = None
+    day_of_month: int | None = Field(default=None, ge=1, le=28)
     description: str | None = None
     metadata: dict[str, Any] | None = None
 
     model_config = ConfigDict(extra="forbid")
+
+    @field_validator("day_of_month", mode="wrap")
+    @classmethod
+    def name_accepted_days(cls, value: Any, handler: ValidatorFunctionWrapHandler) -> int | None:
+        """Name both bounds in the error of a day outside 1 to 28."""
+        try:
+            return handler(value)
+        except ValidationError as error:
+            if error.errors()[0]["type"] in ("greater_than_equal", "less_than_equal"):
+                raise PydanticCustomError("day_of_month", "Input should be a day from 1 to 28") from error
+            raise
 
 
 class PipelineOptions(BaseModel):
@@ -1128,7 +1150,7 @@ class PartitionParamsOptions(BaseModel):
     Raises
     ------
     ValueError
-        If two of the three names are equal.
+        If a name is empty, or if two of the three names are equal.
 
     Examples
     --------
@@ -1145,9 +1167,9 @@ class PartitionParamsOptions(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    key: str = DEFAULT_PARTITION_PARAMS[0]
-    start: str = DEFAULT_PARTITION_PARAMS[1]
-    end: str = DEFAULT_PARTITION_PARAMS[2]
+    key: str = Field(default=DEFAULT_PARTITION_PARAMS[0], min_length=1)
+    start: str = Field(default=DEFAULT_PARTITION_PARAMS[1], min_length=1)
+    end: str = Field(default=DEFAULT_PARTITION_PARAMS[2], min_length=1)
 
     @model_validator(mode="after")
     def _check_distinct_names(self) -> "PartitionParamsOptions":
@@ -1359,7 +1381,9 @@ class KedroDagsterConfig(BaseModel):
         Maximum number of keys per range run.
     """
 
-    model_config = ConfigDict(validate_assignment=True, extra="forbid")
+    # `dagster.yml` can hold a secret in the wrong place, such as inline credentials. The option of the
+    # root model also applies to the errors of its nested models.
+    model_config = ConfigDict(validate_assignment=True, extra="forbid", hide_input_in_errors=True)
 
     loggers: dict[str, LoggerOptions] | None = None
     executors: dict[str, ExecutorOptions] | None = None

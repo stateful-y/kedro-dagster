@@ -1963,7 +1963,6 @@ wheels = [
 name = "kedro-dagster"
 source = { editable = "." }
 dependencies = [
-    { name = "cachetools" },
     { name = "dagster" },
     { name = "dagster-dg-cli" },
     { name = "dagster-webserver" },
@@ -2043,8 +2042,7 @@ tests = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cachetools", specifier = ">=4.1" },
-    { name = "dagster", specifier = ">=1.10,<2.0" },
+    { name = "dagster", specifier = ">=1.10.20,<2.0" },
     { name = "dagster-dg-cli" },
     { name = "dagster-mlflow", marker = "extra == 'mlflow'" },
     { name = "dagster-webserver" },

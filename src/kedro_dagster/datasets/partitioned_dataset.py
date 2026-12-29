@@ -77,11 +77,18 @@ def parse_dagster_definition(
 class DagsterPartitionedDataset(PartitionedDataset):
     """Kedro dataset whose partitions are the partitions of a Dagster partition definition.
 
-    A Dagster job or asset that writes or reads this dataset is partitioned by its
-    definition, and each run processes one partition key, or one range of keys. Outside
-    Dagster, for example with `kedro run`, the dataset behaves as Kedro's
-    `PartitionedDataset`: it loads every partition present in storage and saves every
-    partition it is given.
+    In a Dagster run with a partition key, or with a range of keys, a node reads the
+    partitions that the keys of the run need and writes exactly the keys of the run. A
+    node runs with a key when it reads a partitioned dataset and writes one, or when it
+    reads or writes this dataset and declares a partition parameter such as
+    `params:partition_key`. A node linked to such a node by an in-memory dataset runs with
+    the same key.
+
+    Other nodes run with no key. A node that reads this dataset and writes no partitioned
+    dataset receives every partition present in storage. A node that writes this dataset
+    and reads no partitioned dataset writes every partition it returns. Outside Dagster,
+    for example with `kedro run`, the dataset behaves as Kedro's `PartitionedDataset`: it
+    loads every partition present in storage and saves every partition it is given.
 
     The partition with key `K` is stored at `path` joined with `K` followed by
     `filename_suffix`, and is read and written with the dataset configured under
@@ -97,15 +104,16 @@ class DagsterPartitionedDataset(PartitionedDataset):
       no key that writes partitions of this dataset registers the keys it wrote.
 
     Any other definition, such as a `MultiPartitionsDefinition`, is rejected when the
-    catalog is loaded.
+    dataset is built. A Dagster project then fails to load when a translated node reads or
+    writes the dataset.
 
     Accepted mappings, given under `partition_mapping` on the upstream dataset and keyed
     by the name of the downstream dataset, or by a dataset pattern that matches it:
     `IdentityPartitionMapping`, `StaticPartitionMapping` and
     `TimeWindowPartitionMapping`. A mapping applies to the reads of this dataset by the
     node that writes the downstream dataset. With no mapping, a node reads the same key
-    when the two definitions are equal, and the periods that fall inside its own period
-    when both are time-window definitions.
+    when the two definitions are equal, and the periods that overlap its own period when
+    both are time-window definitions.
 
     Parameters
     ----------
@@ -128,8 +136,10 @@ class DagsterPartitionedDataset(PartitionedDataset):
     fs_args : dict[str, Any] or None
         Filesystem args for the underlying dataset.
     overwrite : bool
-        Whether `save` removes the storage location before it writes. A Dagster run
-        never removes the partitions it does not write.
+        Whether `save` removes the storage location before it writes. A Dagster run with
+        a key or a range of keys never removes the partitions it does not write. A
+        Dagster run with no key calls `save`, as `kedro run` does, so with `overwrite`
+        set to true it removes every partition that the node does not return.
     save_lazily : bool
         Whether to save lazily.
     allow_missing_partitions : bool
@@ -425,14 +435,23 @@ class DagsterPartitionedDataset(PartitionedDataset):
         Parameters
         ----------
         keys : Iterable[str]
-            Partition keys to check, with one existence check each.
+            Partition keys to check, with one existence check each. The cached listings
+            of their folders are cleared first, so that a partition written by another
+            process is found.
 
         Returns
         -------
         list[str]
             Missing keys, in the order given.
         """
-        return [key for key in keys if not self._filesystem.exists(self._partition_to_path(key))]
+        self._invalidate_caches()
+        filesystem = self._filesystem
+        paths = {key: self._partition_to_path(key) for key in keys}
+        # `_invalidate_caches` clears the listing of `path` only, and some filesystems cache it
+        # under a path with no protocol. A key with a `/` is stored in a sub-folder.
+        for folder in {path.rpartition(self._sep)[0] for path in paths.values()}:
+            filesystem.invalidate_cache(folder)
+        return [key for key, path in paths.items() if not filesystem.exists(path)]
 
     def save_partitions(self, data: dict[str, Any]) -> None:
         """Write each partition at its own path, leaving every other partition in place.

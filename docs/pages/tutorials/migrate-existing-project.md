@@ -5,6 +5,7 @@ This guide shows you how to add Dagster orchestration to an existing Kedro proje
 ## Prerequisites
 
 - An existing Kedro project (1.x)
+- Dagster 1.10.20 or later, if the project already uses Dagster
 - The project runs successfully with `kedro run`
 
 ## 1. Install Kedro-Dagster
@@ -43,7 +44,7 @@ This creates three files:
 | ---- | ------- |
 | `conf/base/dagster.yml` | Orchestration configuration (jobs, executors, schedules) |
 | `src/<package>/definitions.py` | Dagster entry point that loads your project |
-| `dg.toml` | Dagster `dg` CLI configuration (Dagster >= 1.10.6) |
+| `dg.toml` | Dagster `dg` CLI configuration |
 
 If any of these files already exist (from a previous attempt), use `--force` to overwrite:
 

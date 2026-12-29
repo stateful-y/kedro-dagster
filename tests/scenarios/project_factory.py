@@ -87,6 +87,14 @@ def build_kedro_project_scenario(
         KedroProjectOptions: The options object populated with project_name, project_path,
         package_name and any scenario-specific configs.
     """
+    if options.scenario_folder is not None and (
+        options.catalog
+        or options.dagster is not None
+        or options.parameters is not None
+        or options.pipeline_registry_py is not None
+    ):
+        raise ValueError("A scenario folder replaces catalog, dagster, parameters and pipeline_registry_py.")
+
     # Create the Kedro project in an isolated, fresh environment using `uv run`
     # so that local Kedro plugins installed on the developer machine are not picked up.
     # We pin Kedro to the version range declared in this project (see pyproject.toml).
@@ -137,8 +145,6 @@ def build_kedro_project_scenario(
 
     pipeline_registry_py = options.pipeline_registry_py
     if options.scenario_folder is not None:
-        if options.catalog or options.dagster or options.parameters is not None or pipeline_registry_py:
-            raise ValueError("A scenario folder replaces catalog, dagster, parameters and pipeline_registry_py.")
         for filename in SCENARIO_FOLDER_CONF_FILES:
             source = options.scenario_folder / filename
             if source.exists():

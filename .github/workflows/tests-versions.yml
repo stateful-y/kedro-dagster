@@ -35,14 +35,14 @@ jobs:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
         os: [ubuntu-latest]
         kedro_spec: ["kedro>=1.2,<2.0", "kedro>=1.0,<1.2"]
-        dagster_spec: ["dagster>=1.10,<1.11", "dagster>=1.11,<1.12", "dagster>=1.12,<1.13",]
+        dagster_spec: ["dagster>=1.10.20,<1.11", "dagster>=1.11,<1.12", "dagster>=1.12,<1.13",]
         exclude:
           - python-version: "3.14"
-            dagster_spec: "dagster>=1.10,<1.11"
+            dagster_spec: "dagster>=1.10.20,<1.11"
           - python-version: "3.14"
             dagster_spec: "dagster>=1.11,<1.12"
           # dagster-dg-core 1.10 requires click<8.2 and Kedro 1.2 requires click>=8.2.
-          - dagster_spec: "dagster>=1.10,<1.11"
+          - dagster_spec: "dagster>=1.10.20,<1.11"
             kedro_spec: "kedro>=1.2,<2.0"
     steps:
       - name: Checkout repository

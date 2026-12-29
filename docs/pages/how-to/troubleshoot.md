@@ -179,10 +179,10 @@ In a run with no key, a node that writes a dataset with a static or time-window 
 ### A partition key leads outside the dataset path
 
 ```text
-The partition keys '../other' of 'parts' are absolute paths or have a '..' segment, so they would be stored outside the dataset path. Use keys that name a location under the path.
+The partition keys '../other' of 'parts' are absolute paths, have a '..' segment or contain a control character such as a tab, so they can be stored outside the dataset path. Use keys that name a location under the path.
 ```
 
-A partition is stored at the dataset `path` joined with its key. In every Dagster run, kedro-dagster rejects a key that is an absolute path or has a `..` segment, before any partition is read or written. Keys with `/` that name a sub-folder are accepted. For a dynamic definition, delete the key from the definition in the Dagster UI, and correct the node or the sensor that added it.
+A partition is stored at the dataset `path` joined with its key. In every Dagster run, kedro-dagster rejects a key that is an absolute path, has a `..` segment or contains a control character such as a tab or a newline, before any partition is read or written. Keys with `/` that name a sub-folder are accepted. For a dynamic definition, delete the key from the definition in the Dagster UI, and correct the node or the sensor that added it.
 
 ### An in-memory value is missing on another host
 
@@ -210,7 +210,7 @@ kedro-mlflow raises this when a node reads a `MlflowModelTrackingDataset` in ano
 
 ## Projects that fail to load
 
-kedro-dagster checks the partition groups, the mappings and the range settings when the project loads, before Dagster sees any job. Each entry below starts with the start of the error message. [Understand the load-time errors](use-partitions.md#understand-the-load-time-errors) lists them in one table.
+kedro-dagster checks the partition groups, the mappings and the range settings when the project loads, before Dagster sees any job. Each entry below starts with the start of the error message. [Understand the load-time errors](use-partitions.md#understand-the-load-time-errors) lists them in one table. The last entry, on catalog entries, covers errors whose first words come from Kedro.
 
 ### `Job '...' cannot run with one partition key`
 
@@ -286,7 +286,7 @@ The mapping names keys that the definition of the read dataset, or of the node, 
 
 #### `. The key '...' selects no key of '...'`
 
-With two static definitions, a key of the node maps to no key of the read dataset. Map the key under `partition_mapping`, or set `allow_missing_partitions: true` in the catalog entry of the read dataset. See [Read static keys that have other names](use-partitions.md#read-static-keys-that-have-other-names).
+With two static definitions, a key of the node maps to no key of the read dataset. The message lists every such key. With several keys it reads `The keys '...', '...' select no key of '...'`. Map each of them under `partition_mapping`, or set `allow_missing_partitions: true` in the catalog entry of the read dataset. See [Read static keys that have other names](use-partitions.md#read-static-keys-that-have-other-names).
 
 ### `Nodes '...' and '...' are built into one asset`
 
@@ -294,7 +294,7 @@ Two nodes of one asset read one dataset with different partition mappings. Decla
 
 ### `The asset of the nodes linked to '...' is a Dagster graph named`
 
-The name of the asset of linked nodes is also the name of a node. Rename the node. See [Understand the load-time errors](use-partitions.md#understand-the-load-time-errors).
+The asset of linked nodes is named after the first node of the set, with the suffix `_set`. That name is also the Dagster name of a node, or of a dataset that a translated node reads and no translated node writes. The message names the node or the dataset. Rename it, or rename the first node of the set. See [Understand the load-time errors](use-partitions.md#understand-the-load-time-errors).
 
 ### `Node '...' declares 'params:...', a partition parameter, but`
 
@@ -311,6 +311,25 @@ A node that opts in to range runs runs with no key, has a definition with no tim
 ### `` `range_runs.nodes` names the node '...' ``
 
 An entry under `range_runs.nodes` in `dagster.yml` names a node that no registered pipeline holds, or a node that does not carry the tag `kedro_dagster.range`. Use the full Kedro node name, add the tag, or remove the entry. See [Process a range of keys in one run](use-partitions.md#process-a-range-of-keys-in-one-run) and [Range runs](../reference/configuration.md#range-runs).
+
+### A catalog entry cannot be built
+
+```text
+CSVDataset.__init__() got an unexpected keyword argument 'save_ags'. Did you mean 'save_args'?.
+Dataset 'summary' must only contain arguments valid for the constructor of 'kedro_datasets.pandas.csv_dataset.CSVDataset'.
+```
+
+```text
+Dataset 'daily_sales' cannot be built. Failed to instantiate partitions definition 'DailyPartitionsDefinition' with config: {'start_dte': '2024-01-01'}: ...
+```
+
+A node of a translated pipeline reads or writes a dataset whose catalog entry exists and cannot be built: an unknown argument, a misspelled class, or a `partition` or `partition_mapping` block that is not supported or holds a wrong argument. The message names the dataset. Correct the entry in `catalog.yml`. A name with no catalog entry gives no error: it is an in-memory dataset.
+
+```text
+The catalog entry of 'archive' cannot be built. Only nodes of pipelines that are not translated use it ('export', 'publish'), so the project still loads. ...
+```
+
+This is a warning. No job of `dagster.yml` uses a pipeline that holds these nodes, so loading succeeds. Correct the entry before you declare a job for them. With kedro-mlflow, an entry whose dataset cannot be created fails loading in this case too, because its hook builds every entry of the catalog.
 
 ## Debugging guide
 

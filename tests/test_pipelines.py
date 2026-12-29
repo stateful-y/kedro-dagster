@@ -87,7 +87,7 @@ def test_pipeline_translator_to_dagster_with_executor(env, request):
     # The configured executor is wrapped so that it fires the pipeline hooks
     executor_def = jobs["default"].executor_def
     assert executor_def.name == "in_process"
-    assert with_kedro_hooks(executor_def, {}) is executor_def
+    assert with_kedro_hooks(executor_def, pipeline_translator.kedro_runs) is executor_def
 
     # The translator keeps the Kedro data of the job for the executor wrapper
     registered = pipeline_translator.kedro_runs.jobs[jobs["default"].name]
