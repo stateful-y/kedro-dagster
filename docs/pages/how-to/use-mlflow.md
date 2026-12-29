@@ -57,7 +57,7 @@ An asset run uses the executor passed to `dg.Definitions` in `definitions.py`. P
 
 A node that runs per key can log a model or metrics into the MLflow run of its Dagster run, so each key gets its own model and metrics:
 
-- `MlflowModelTrackingDataset` and the metric datasets (`MlflowMetricDataset`, `MlflowMetricHistoryDataset`, `MlflowMetricsHistoryDataset`) work on a per-key node with no configuration. They write into the MLflow run of the Dagster run, so the runs of a backfill do not overwrite each other.
+- `MlflowModelTrackingDataset` and the metric datasets (`MlflowMetricDataset`, `MlflowMetricHistoryDataset`, `MlflowMetricsHistoryDataset`) work on a per-key node with no configuration. They write into the MLflow run of the Dagster run, so the runs of a backfill do not overwrite each other. A metric dataset declared through a dataset factory, such as `"{namespace}.r2_score"`, needs an explicit `key`, for example `key: "{namespace}.r2_score"`: kedro-mlflow sets the key to the entry name only for entries written out in the catalog, and the save otherwise fails with `Metric name cannot be None`.
 - A metric dataset whose catalog entry sets a fixed `run_id` writes into that one MLflow run from every key. Loading fails when a per-key node writes it.
 - A node that reads a tracked model or a tracked metric must run in the same job as the node that wrote it, because the dataset can only be read in the MLflow run that wrote it. Loading fails when a job holds only one of them.
 - A re-execution from failure that runs the reading node without the writing node fails before any node runs, because the re-execution opens a new MLflow run. Re-execute the whole run, with every step.

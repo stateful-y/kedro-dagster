@@ -984,6 +984,30 @@ class TestKeyedRuns:
         assert sorted(run.materializations, key=str) == [("base/archive_copy", None), ("base/archive_exported", None)]
 
 
+def test_one_pipeline_split_into_a_keyed_job_and_a_collector_job(scenario):
+    """`to_outputs` and `from_inputs` give the two groups of one Kedro pipeline a job each."""
+    run = scenario("one_pipeline_two_jobs")
+    run.write_partitions("data/01_raw/sales")
+    for key in run.keys:
+        run.run("clean_sales", key)
+        assert run.recorder.inputs == {"clean": {"raw_sales": [key]}}
+
+    run.run("summarize_sales")
+
+    assert _files(run.path, "data/02_intermediate/sales") == [f"{key}.csv" for key in run.keys]
+    assert run.recorder.inputs == {"summarize": {"clean_sales": run.keys}}
+    assert pd.read_csv(run.path / "data/08_reporting/sales_summary.csv")["key"].tolist() == run.keys
+
+
+def test_one_pipeline_in_one_job_fails_to_load(project_scenario_factory, defs_writer):
+    """Without the split, the job holds a per-key node and a node with no key."""
+    options = _scenario_options("one_pipeline_two_jobs")
+    options.dagster = {"jobs": {"sales": {"pipeline": {"pipeline_name": "sales"}}}}
+    path = project_scenario_factory(options, project_name="one-pipeline-one-job").project_path
+    with pytest.raises(ValueError, match="cannot run with one partition key"):
+        load_defs(defs_writer(path))
+
+
 def test_weekly_job_reads_the_days_that_the_daily_job_wrote(scenario):
     """Task 5.5: the daily job writes seven days, then the weekly job reads them from its files."""
     run = scenario("daily_and_weekly_jobs")

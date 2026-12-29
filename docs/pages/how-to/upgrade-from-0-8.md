@@ -9,7 +9,7 @@ This guide lists the changes a project built with Kedro-Dagster 0.8 needs after 
 
 ## Update Dagster and correct the catalog
 
-1. Kedro-Dagster now requires `dagster>=1.10.20`. Upgrade a project on Dagster 1.10.0 to 1.10.19 to the newest 1.10 release or later.
+1. Upgrade Kedro-Dagster, for example with `uv add "kedro-dagster>=1.0"` or `pip install --upgrade "kedro-dagster>=1.0"`. Kedro-Dagster now requires `dagster>=1.10.20`: upgrade a project on Dagster 1.10.0 to 1.10.19 to the newest 1.10 release or later.
 
 2. A catalog entry that cannot be built now fails loading, with the error of the entry, when a node of a translated pipeline uses it. Examples are an unknown argument, a misspelled class, and an unsupported partition definition or mapping. Before, such a dataset was treated as in-memory, and nothing was written to it. Correct the entry (see [A catalog entry cannot be built](troubleshoot.md#a-catalog-entry-cannot-be-built)).
 
@@ -28,6 +28,13 @@ Kedro pipeline hooks now fire from the executor of each run, in job runs and in 
     )
     ```
 
+    Asset runs use this executor. When a node reads a model that another node of the same run tracked with kedro-mlflow, the two nodes must run in one process, so make two changes:
+
+    - Wrap `dg.in_process_executor` here, in place of the template's `dg.multiprocess_executor`, which runs each step in its own process.
+    - Give each job that holds such a pair an in-process executor in `dagster.yml`.
+
+    Otherwise the reader fails at run time with `DatasetError: To load from a given model_uri, you must either...` (see [Track a model per partition](use-mlflow.md#track-a-model-per-partition)). A 0.8 project with a multiprocess executor on such a job fails the same way.
+
 2. Replace `job.execute_in_process()` on jobs built by Kedro-Dagster with `kedro_dagster.execute_in_process(job, dagster_code_location.kedro_runs)`, and `dagster.materialize(assets)` over Kedro-Dagster assets with `kedro_dagster.materialize(assets, dagster_code_location.kedro_runs)`, for example in tests and scripts. Both helpers take the arguments of the Dagster functions after the `KedroRuns` object.
 
 3. Remove references to the removed ops and to `on_pipeline_error_sensor`, for example in op selections, run status sensors or alerts. `DagsterCodeLocation.named_sensors` is now always empty, and the job graph no longer shows the two hook ops. `on_pipeline_error` no longer fires for a launch that fails before the pipeline starts: use Dagster's run failure alerting for those (see [Launches Rejected Before the Pipeline Starts](../explanation/hook-lifecycle.md#launches-rejected-before-the-pipeline-starts)).
@@ -44,7 +51,7 @@ Kedro pipeline hooks now fire from the executor of each run, in job runs and in 
 
 Each persisted dataset is an asset. Nodes linked by an in-memory dataset form one graph-backed asset definition (see [Node translation](../explanation/architecture.md#node-translation)).
 
-1. In-memory datasets no longer appear as assets, and no materialization is recorded for them. Dagster launches the nodes that such a dataset links as one asset definition. Make asset selections and automation conditions that named an in-memory dataset name a persisted dataset of the same set. A node that writes no persisted dataset and feeds no node that does, such as a node with no outputs, runs only in job runs.
+1. In-memory datasets no longer appear as assets, and no materialization is recorded for them. Dagster launches the nodes that such a dataset links as one asset definition. Make asset selections and automation conditions that named an in-memory dataset name a persisted dataset of the same set. A node that writes no persisted dataset and feeds no node that does, such as a node with no outputs, runs only in job runs. A kedro-mlflow tracking dataset that a node reads is not persisted, so a set whose only stored output is a model that the set reads back has no asset. To give such a set an asset, add an output that no node reads, such as a `kedro_mlflow.io.metrics.MlflowMetricDataset`: a tracking dataset that no node reads is an asset output of its writer. Declared through a dataset factory, a metric dataset needs an explicit `key`, because kedro-mlflow sets the key to the entry name only for entries written out in the catalog.
 
 2. The Kedro parameters of an asset run move in the run configuration from `ops.<node>_asset.config` to `ops.<graph>.ops.<node>.config`, where `<graph>` is the graph of the node's asset. Update Launchpad presets, and the `run_config` of schedules, sensors and scripts that set them:
 
@@ -82,6 +89,8 @@ Kedro-Dagster now stores the values of in-memory datasets with its own IO manage
     )
     ```
 
+    Code that imported the `resources` variable of `definitions.py`, for example a test, reads `dagster_code_location.named_resources` instead.
+
 2. If the executor runs steps on other hosts or containers (`k8s_job_executor`, `docker_executor`, the Celery executors, or `dask_executor` with a remote scheduler), set `memory_storage.base_path` in `dagster.yml` to a location every step can reach, for example the bucket that the `io_manager` pointed at. Move the keys and endpoint options that the `io_manager` was given to an entry of `credentials.yml`, and name it in `memory_storage.credentials` (see [Memory storage](../reference/configuration.md#memory-storage)).
 
 ## Move partitioned jobs and schedules
@@ -90,17 +99,24 @@ Each node that reads and writes partitioned datasets now runs once per partition
 
 1. A job that used the fan-out now needs a partition key. Launch one key from the job page, or a backfill for several keys. Run configuration set for the removed per-key ops at `ops.<node>__<key>.config` moves to `ops.<node>.config` in Launchpad presets, schedules, sensors and scripts.
 
-2. A pipeline with a writer of all keys, per-key nodes and a collector no longer fits one job. Declare one job per group of nodes (see [Declare one job per group of nodes](use-partitions.md#declare-one-job-per-group-of-nodes)). Remove the `DagsterNothingDataset` workaround and the second catalog entry on the same path.
+2. A pipeline with a writer of all keys, per-key nodes and a collector no longer fits one job, and fails to load with `Job '...' cannot run with one partition key`. Declare one job per group of nodes, for example with `to_outputs` on the keyed job and `from_inputs` on the collector job, or with one Kedro pipeline per group. With `from_inputs`, list every input that a node of the collector group starts from, not only the partitioned dataset: a node that starts from another input is left out of the job, and the job fails to load when that node is linked to the others by a dataset that is not persisted (see [Split one Kedro pipeline into jobs](use-partitions.md#split-one-kedro-pipeline-into-jobs)). With one Kedro pipeline per group, `kedro run --pipeline <old name>` no longer runs the per-key node: make scripts, CI and container commands run both pipelines, for example `kedro run --pipelines <keyed>,<collector>`.
 
-3. A per-key node that also writes an ordinary persisted dataset is rejected when the project loads. Make that output partitioned or in-memory, or, when each run writes to its own place (a table append, for example), set `metadata.run_scoped: true` on it (see [Outputs that belong to the run](use-partitions.md#outputs-that-belong-to-the-run)). kedro-mlflow model and metric tracking datasets need nothing.
+    Then remove the `DagsterNothingDataset` workaround and the second catalog entry on the same path:
 
-4. A `schedule` on a job that became time-partitioned must drop `cron_schedule` and `execution_timezone`. The cadence and the time zone come from the partition definition, and the offset fields set the time of the runs (see [Schedule a partitioned job](use-partitions.md#schedule-a-partitioned-job)). A named schedule under `schedules` that a time-partitioned job and an unpartitioned job share, also through a job factory that renders both kinds, is split into one entry per kind of job, or overridden for one kind with a more specific factory or a literal job.
+    - Make the collector read the `DagsterPartitionedDataset` itself. A node that runs with no key receives every stored partition, and under `kedro run` the dataset acts as a `PartitionedDataset`.
+    - Remove the marker output from the per-key node, which no longer returns `NOTHING_OUTPUT`, and the marker input from the collector.
 
-5. A `schedule` on a job partitioned by a static definition now launches one run per key at each tick. Before, one run processed every key. With K keys, each tick launches K runs at once, and each run loads the Kedro project. Bound them with Dagster's run queue limits or tag concurrency limits.
+3. Launch the collector job after every keyed run has succeeded. Before, one job ran the per-key ops and the collector in order. Do not put the same `schedule` on the two jobs: both would start at the same tick. Schedule the keyed job only, and launch the collector from a sensor (see [Read every key from a job with no key](use-partitions.md#read-every-key-from-a-job-with-no-key)). Dagster names a schedule after its job, so the schedule of a keyed job with a new name is a new schedule, created stopped: start it once after the deploy. Dagster also creates the new sensor stopped: start it once, or set `default_status=dg.DefaultSensorStatus.RUNNING` on it. A job that runs after the collector and shared the schedule of the old job, such as a training job, would start at the same tick as the keyed runs: launch it from a sensor on the success of the collector run.
 
-6. The dataset of a writer of all keys has an unpartitioned asset. Each run of the writer records one materialization of it with no key, whose `written_keys` metadata lists the keys written. To get a status per key and per-key backfills for it, give the node the key as an input (`params:partition_key`), or opt it in to range runs (see [Process a range of keys in one run](use-partitions.md#process-a-range-of-keys-in-one-run)).
+4. A per-key node that also writes an ordinary persisted dataset is rejected when the project loads. Make that output partitioned or in-memory, or, when each run writes to its own place (a table append, for example), set `metadata.run_scoped: true` on it (see [Outputs that belong to the run](use-partitions.md#outputs-that-belong-to-the-run)). kedro-mlflow model and metric tracking datasets need nothing.
 
-7. A run of a partitioned Kedro-Dagster job or asset launched with no key, and a run whose selection holds assets of more than one group (two partition definitions, or keyed assets with assets that have no key), now fail before the pipeline starts. Give a partition key to every schedule, sensor and asset job of your own that targets them, for example with `dg.build_schedule_from_partitioned_job`, or `partition_key` on a `RunRequest`. Launch a mixed selection as one asset backfill, or as one per group when the assets at its root have different partition definitions: the message says which. A hand-written asset in the selection counts by its own partition definition.
+5. A `schedule` on a job that became time-partitioned must drop `cron_schedule` and `execution_timezone`. The cadence and the time zone come from the partition definition, and the offset fields set the time of the runs (see [Schedule a partitioned job](use-partitions.md#schedule-a-partitioned-job)). A named schedule under `schedules` that a time-partitioned job and an unpartitioned job share, also through a job factory that renders both kinds, is split into one entry per kind of job, or overridden for one kind with a more specific factory or a literal job.
+
+6. A `schedule` on a job partitioned by a static definition now launches one run per key at each tick. Before, one run processed every key. With K keys, each tick launches K runs at once, and each run loads the Kedro project. Bound them with Dagster's run queue limits or tag concurrency limits.
+
+7. The dataset of a writer of all keys has an unpartitioned asset. Each run of the writer records one materialization of it with no key, whose `written_keys` metadata lists the keys written. To get a status per key and per-key backfills for it, give the node the key as an input (`params:partition_key`), or opt it in to range runs (see [Process a range of keys in one run](use-partitions.md#process-a-range-of-keys-in-one-run)).
+
+8. A run of a partitioned Kedro-Dagster job or asset launched with no key, and a run whose selection holds assets of more than one group (two partition definitions, or keyed assets with assets that have no key), now fail before the pipeline starts. Give a partition key to every schedule, sensor and asset job of your own that targets them, for example with `dg.build_schedule_from_partitioned_job`, or `partition_key` on a `RunRequest`. Launch a mixed selection as one asset backfill, or as one per group when the assets at its root have different partition definitions: the message says which. A hand-written asset in the selection counts by its own partition definition.
 
 ## Roll back to 0.8
 

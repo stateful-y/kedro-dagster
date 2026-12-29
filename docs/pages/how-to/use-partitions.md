@@ -51,6 +51,29 @@ A job holds the nodes of one group, and takes its partition definition. Declare 
 
 The grouping uses every registered Kedro pipeline, so the group of a node does not depend on which jobs you declare. See [How nodes are grouped by partition key](../explanation/architecture.md#how-nodes-are-grouped-by-partition-key) for the full rules.
 
+### Split one Kedro pipeline into jobs
+
+When one Kedro pipeline holds nodes of several groups, such as a per-key node and a collector, give each group its own job with the filters of the `pipeline` block. Here `to_outputs` keeps the nodes that the partitioned dataset needs, and `from_inputs` keeps the nodes that read it. `from_inputs` keeps only the nodes downstream of the inputs it lists, so list every input that a node of the collector group starts from, not only the partitioned dataset:
+
+```yaml title="dagster.yml"
+--8<-- "tests/scenarios/partitions/one_pipeline_two_jobs/dagster.yml"
+```
+
+```python title="pipeline_registry.py"
+--8<-- "tests/scenarios/partitions/one_pipeline_two_jobs/pipeline_registry.py"
+```
+
+```yaml title="catalog.yml"
+--8<-- "tests/scenarios/partitions/one_pipeline_two_jobs/catalog.yml"
+```
+
+Two other ways give the same split:
+
+- List the nodes of each group under `node_names`. Update the lists when you add a node.
+- Register one Kedro pipeline per group, and select each one with `pipeline_name`. `kedro run --pipeline` then runs only one group: run both with `kedro run --pipelines <keyed>,<collector>`, and add the new pipeline to a `pipeline_registry.py` that lists its pipelines by name.
+
+The filters of one job combine as in Kedro: different kinds of filter narrow the selection, but `tags` keeps the nodes that have any of the listed tags. A group tag added next to another tag (`tags: [candidate1, keyed]`) does not narrow the job. Use the group tag in place of the other tag, or use `to_outputs`, `from_inputs` or `node_names` next to it. In a [job factory](use-job-factories.md), placeholders are interpolated in these filters too, for example `to_outputs: ["{product}.clean_sales"]`.
+
 ## Run one key
 
 In the Dagster UI, open the job's **Launchpad**, pick the partition key, and launch the run. The run processes that key only: each node reads the partitions its key needs and writes the partition of its key.
@@ -224,7 +247,9 @@ A **collector** reads a partitioned dataset, writes no partitioned dataset and d
 --8<-- "tests/scenarios/partitions/collector/pipeline_registry.py"
 ```
 
-A collector job is an ordinary job with no partition definition: launch it after the keyed runs it summarizes, or schedule it.
+A collector job is an ordinary job with no partition definition. Launch it after the keyed runs it summarizes have succeeded. Do not give the keyed job and the collector job the same `schedule`: both then start at the same tick, and the collector reads the partitions of the previous tick, or none. Schedule the keyed job only, and launch the collector from a Dagster sensor that requests a run once the latest run of every key has succeeded and was created after the latest collector run. Read the latest run of each key in any status: a newer run in progress or failed must hide an older success, or the collector can run while new keyed runs still write. The [example project](../tutorials/example-project.md#order-the-jobs-with-a-schedule-and-sensors) has such a sensor.
+
+Dagster creates a sensor stopped, as it does a schedule: start it once after the deploy, or set `default_status=dg.DefaultSensorStatus.RUNNING` on it. A job that runs after the collector, such as a training job, follows the same rule: launch it from a sensor on the success of the collector run, not from the schedule of the keyed job.
 
 ## Pass the partition key to a node
 
@@ -425,7 +450,7 @@ kedro-dagster checks the groups and the mappings when it loads the project, befo
 
 | Message starts with | Meaning | Fix |
 |---------------------|---------|-----|
-| `Job '...' cannot run with one partition key` | The job holds nodes of several groups. The message lists each group with its nodes. | Split the job, for example with `node_names` or `tags`. |
+| `Job '...' cannot run with one partition key` | The job holds nodes of several groups. The message lists each group with its nodes. | Split the job, for example with `to_outputs` and `from_inputs`. See [Split one Kedro pipeline into jobs](#split-one-kedro-pipeline-into-jobs). |
 | `Job '...' holds '...' but not '...'` | The job holds part of the nodes linked by an in-memory dataset. | Add the missing nodes to the job, or persist the dataset that links them. |
 | `Node '...' writes datasets with different partition definitions` | A node writes two definitions. | Split the node. |
 | `Node '...' declares '...' and reads datasets with different partition definitions` | A node that declares a partition parameter and writes no partitioned dataset reads two definitions. | Split the node, or remove the partition parameter so that the node runs once with no key. |

@@ -1,0 +1,11 @@
+jobs:
+  clean_sales:
+    pipeline:
+      pipeline_name: sales
+      to_outputs:
+      - clean_sales
+  summarize_sales:
+    pipeline:
+      pipeline_name: sales
+      from_inputs:
+      - clean_sales

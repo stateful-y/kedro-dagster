@@ -31,7 +31,7 @@ Additionally, `DagsterPartitionedDataset` gives a Kedro dataset a [Dagster parti
 
 ### Catalog translation
 
-Only persisted datasets become Dagster assets. A dataset is persisted when the catalog stores it between runs. Four kinds of datasets are not persisted: an in-memory dataset, a dataset absent from the catalog, a kedro-mlflow `MlflowModelTrackingDataset`, and a kedro-mlflow metric dataset with no `run_id`. Their values exist only in the run that writes them, so they are not assets.
+Only persisted datasets become Dagster assets. A dataset is persisted when the catalog stores it between runs. Four kinds of datasets are not persisted: an in-memory dataset, a dataset absent from the catalog, a kedro-mlflow `MlflowModelTrackingDataset`, and a kedro-mlflow metric dataset with no `run_id`. Their values exist only in the run that writes them, so they are not assets. A kedro-mlflow tracking dataset that no node of the registered pipelines reads is the exception: it links no nodes, so it is an asset output of its writer, and its writer runs in asset runs.
 
 - **Asset outputs**: each persisted dataset that a node writes is an output of the asset of that node (see [Node translation](#node-translation)).
 - **Asset specifications**: each persisted dataset that no translated node writes, such as a raw input, is an asset specification with no parent. Its group is `external`, or the group of its reader when that reader also reads a `DagsterNothingDataset`.

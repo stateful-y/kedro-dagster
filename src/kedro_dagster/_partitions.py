@@ -1078,7 +1078,7 @@ class _PlanBuilder:
         return (
             f"Job '{job_name}' cannot run with one partition key:\n"
             + "\n".join(lines)
-            + "\nPut each group in its own job, for example with `node_names` or `tags`.\n"
+            + "\nPut each group in its own job, for example with `to_outputs` and `from_inputs`, or `node_names`.\n"
             "A node runs per key when it writes a partitioned dataset and reads one or declares "
             f"`params:{self.key_param}`, or when it reads one and declares `params:{self.key_param}`."
         )

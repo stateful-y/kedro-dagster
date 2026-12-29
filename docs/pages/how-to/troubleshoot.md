@@ -46,6 +46,16 @@ See [Hook Lifecycle](../explanation/hook-lifecycle.md#pipeline-level-hooks).
 
 Some configuration changes require a full server restart and are not hot-reloaded.
 
+### `kedro dagster list defs` fails and prints no error
+
+When the definitions of the project fail to load, `kedro dagster list defs` exits with the code of `dg list defs`, which prints no error. Import `definitions.py` with the `KEDRO_ENV` that the command sets, to see the error:
+
+```bash
+KEDRO_ENV=<ENV> python -c "import <package_name>.definitions"
+```
+
+`<package_name>` is the package under `src/`. A common cause is an environment variable that a configuration file reads with `${oc.env:...}` and that the shell does not set.
+
 ### `InterpolationKeyError` when loading `dagster.yml`
 
 ```text
@@ -214,7 +224,7 @@ kedro-dagster checks the partition groups, the mappings and the range settings w
 
 ### `Job '...' cannot run with one partition key`
 
-The job holds nodes of several groups: nodes of different partition definitions, or nodes with a key and nodes with no key. The message lists each group with its nodes. Put each group in its own job, for example with `node_names` or `tags`. See [Declare one job per group of nodes](use-partitions.md#declare-one-job-per-group-of-nodes).
+The job holds nodes of several groups: nodes of different partition definitions, or nodes with a key and nodes with no key. The message lists each group with its nodes. Put each group in its own job, for example with `to_outputs` and `from_inputs`, `node_names`, or one Kedro pipeline per group. A tag added next to another tag does not narrow the job. See [Split one Kedro pipeline into jobs](use-partitions.md#split-one-kedro-pipeline-into-jobs).
 
 ### `Job '...' holds '...' but not '...'`
 
