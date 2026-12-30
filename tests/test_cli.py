@@ -117,6 +117,19 @@ class TestCliInit:
         else:
             assert not dg_toml.exists()
 
+    def test_created_project_loads(self, monkeypatch, kedro_project_no_dagster_config_base):
+        """A project with the files written by 'init' translates into a code location with the default job."""
+        from kedro_dagster.translator import KedroProjectTranslator
+
+        options = kedro_project_no_dagster_config_base
+        bootstrap_project(options.project_path)
+        monkeypatch.chdir(options.project_path)
+        assert CliRunner().invoke(cli_init).exit_code == 0
+
+        location = KedroProjectTranslator(project_path=options.project_path, env=options.env).to_dagster()
+
+        assert "default" in location.named_jobs
+
     def test_existing_config_shows_warning(self, monkeypatch, kedro_project_no_dagster_config_base):
         """A second 'init' without --force warns about existing config files."""
         project_path = kedro_project_no_dagster_config_base.project_path
@@ -181,7 +194,7 @@ class TestCliDev:
         monkeypatch.chdir(cwd)
 
         runner = CliRunner()
-        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call")
+        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=0)
 
         result = runner.invoke(cli_dagster, ["dev"])
 
@@ -199,7 +212,7 @@ class TestCliDev:
         bootstrap_project(project_path)
 
         runner = CliRunner()
-        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call")
+        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=0)
         if DAGSTER_VERSION >= (1, 10, 6):
             result = runner.invoke(
                 cli_dagster,
@@ -272,7 +285,7 @@ class TestCliDev:
         monkeypatch.chdir(project_path)
 
         runner = CliRunner()
-        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call")
+        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=0)
 
         result = runner.invoke(
             cli_dagster,
@@ -412,7 +425,7 @@ class TestCliVersionGating:
             cli_mod = importlib.import_module("kedro_dagster.cli")
             importlib.reload(cli_mod)
 
-            sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call")
+            sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=0)
             runner = CliRunner()
 
             result = runner.invoke(
@@ -481,7 +494,7 @@ class TestCliVersionGating:
             cli_mod = importlib.import_module("kedro_dagster.cli")
             importlib.reload(cli_mod)
 
-            sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call")
+            sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=0)
             runner = CliRunner()
 
             result = runner.invoke(
@@ -531,7 +544,7 @@ class TestCliListDefs:
         init_result = runner.invoke(cli_init, ["-e", kedro_project_spaceflights_quickstart_base.env])
         assert init_result.exit_code == 0
 
-        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call")
+        sp_call = mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=0)
 
         result = runner.invoke(
             cli_dagster,
@@ -544,6 +557,16 @@ class TestCliListDefs:
         kwargs = sp_call.call_args[1]
         assert kwargs["cwd"] == str(project_path)
         assert kwargs["env"]["KEDRO_ENV"] == kedro_project_spaceflights_quickstart_base.env
+
+    @pytest.mark.skipif(utils.DAGSTER_VERSION < (1, 11, 0), reason="dg list defs commands require dagster>=1.11.0")
+    def test_exits_with_the_code_of_dg(self, kedro_project_spaceflights_quickstart_base, monkeypatch, mocker):
+        """A failing 'dg list defs' makes the wrapper exit with the same code."""
+        monkeypatch.chdir(kedro_project_spaceflights_quickstart_base.project_path)
+        mocker.patch("kedro_dagster.cli.commands.subprocess.call", return_value=1)
+
+        result = CliRunner().invoke(cli_dagster, ["list", "defs", "-e", kedro_project_spaceflights_quickstart_base.env])
+
+        assert result.exit_code == 1
 
     @pytest.mark.skipif(utils.DAGSTER_VERSION < (1, 11, 0), reason="dg list defs commands require dagster>=1.11.0")
     def test_real_subprocess_returns_definitions(self, kedro_project_exec_filebacked_base, monkeypatch, tmp_path):
@@ -673,6 +696,12 @@ class TestPatternCommands:
                     "schedule": {"cron_schedule": "0 0 * * *"},
                 },
                 "adhoc": {"pipeline": {"pipeline_name": "adhoc"}},  # no schedule, no namespaces
+                "daily_sales": {"pipeline": {"pipeline_name": "sales"}, "schedule": {"hour_of_day": 2}},
+                "daily_costs": {
+                    "pipeline": {"pipeline_name": "costs"},
+                    "schedule": {"hour_of_day": 2, "minute_of_hour": 5},
+                },
+                "daily_report": {"pipeline": {"pipeline_name": "report"}, "schedule": {"description": "x"}},
             }
         })
 
@@ -694,6 +723,9 @@ class TestPatternCommands:
         assert "nightly" in result.output  # literal job included
         assert "schedule=0 0 * * *" in result.output  # inline ScheduleOptions
         assert "adhoc" in result.output  # literal job with no schedule / no namespaces
+        assert "daily_sales  (pipeline=sales; schedule=hour_of_day=2)" in result.output  # offset with no cron
+        assert "daily_costs  (pipeline=costs; schedule=minute_of_hour=5,hour_of_day=2)" in result.output
+        assert "daily_report  (pipeline=report; schedule=<inline>)" in result.output  # no cron and no offset
 
     def test_list_patterns_lists_factory_keys_only(self, monkeypatch):
         """list-patterns prints factory keys and omits literal jobs."""

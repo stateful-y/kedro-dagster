@@ -290,6 +290,7 @@ nav:
     - CLI: pages/reference/cli.md
     - API: pages/reference/api.md
     - Datasets: pages/reference/datasets.md
+    - Hooks: pages/reference/hooks.md
     - Changelog: pages/reference/changelog.md
     - Citation: pages/reference/citation.md
 

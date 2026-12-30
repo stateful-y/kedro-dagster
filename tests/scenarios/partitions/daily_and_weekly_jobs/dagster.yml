@@ -1,0 +1,7 @@
+jobs:
+  clean_sales:
+    pipeline:
+      pipeline_name: daily
+  weekly_sales:
+    pipeline:
+      pipeline_name: weekly

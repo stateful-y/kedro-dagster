@@ -415,12 +415,15 @@ def link_docs(session: nox.Session) -> None:
     )
 
 
+# Kedro 1.2 renamed the run param `pipeline_name` to `pipeline_names`, so each side of
+# 1.2 is tested.
 KEDRO_SPECS = [
-    "kedro>=1.0,<2.0",
+    "kedro>=1.2,<2.0",
+    "kedro>=1.0,<1.2",
 ]
 
 DAGSTER_SPECS = [
-    "dagster>=1.10,<1.11",
+    "dagster>=1.10.20,<1.11",
     "dagster>=1.11,<1.12",
     "dagster>=1.12,<1.13",
 ]
@@ -432,6 +435,9 @@ DAGSTER_SPECS = [
 @nox.parametrize("with_mlflow", [False, True])
 def test_versions(session: nox.Session, dagster_spec: str, kedro_spec: str, with_mlflow: bool) -> None:
     """Run the test suite across a matrix of Kedro and Dagster versions."""
+    if dagster_spec == "dagster>=1.10.20,<1.11" and kedro_spec == "kedro>=1.2,<2.0":
+        # dagster-dg-core 1.10 requires click<8.2 and Kedro 1.2 requires click>=8.2.
+        session.skip("Kedro 1.2 or later cannot be installed with Dagster 1.10")
     # Install base deps (tests group + optional mlflow extra)
     sync_args = [
         "uv",

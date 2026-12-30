@@ -30,6 +30,12 @@ class KedroProjectOptions:
         parameters_filename: Optional name for parameters file (default: parameters.yml).
         plugins: Optional list of Kedro plugins/packages to preinstall in the isolated uv-run
                  environment used to create the test project (e.g., ["kedro-mlflow"]).
+        scenario_folder: Optional folder whose `catalog.yml`, `dagster.yml` and
+                 `parameters.yml` are copied as they are to conf/<env>/, and whose
+                 `pipeline_registry.py` replaces the project's. The files of the folder
+                 take the place of `catalog`, `dagster`, `parameters` and
+                 `pipeline_registry_py`, which must then be left empty. A `data/`
+                 folder in it is copied to the project's `data/` folder.
     """
 
     project_name: str | None = None
@@ -42,6 +48,10 @@ class KedroProjectOptions:
     parameters_filename: str = "parameters.yml"
     pipeline_registry_py: str | None = None
     plugins: list[str] = field(default_factory=list)
+    scenario_folder: Path | None = None
+
+
+SCENARIO_FOLDER_CONF_FILES = ("catalog.yml", "dagster.yml", "parameters.yml")
 
 
 def _write_yaml(path: Path, data: dict[str, Any]) -> None:
@@ -77,6 +87,14 @@ def build_kedro_project_scenario(
         KedroProjectOptions: The options object populated with project_name, project_path,
         package_name and any scenario-specific configs.
     """
+    if options.scenario_folder is not None and (
+        options.catalog
+        or options.dagster is not None
+        or options.parameters is not None
+        or options.pipeline_registry_py is not None
+    ):
+        raise ValueError("A scenario folder replaces catalog, dagster, parameters and pipeline_registry_py.")
+
     # Create the Kedro project in an isolated, fresh environment using `uv run`
     # so that local Kedro plugins installed on the developer machine are not picked up.
     # We pin Kedro to the version range declared in this project (see pyproject.toml).
@@ -125,6 +143,16 @@ def build_kedro_project_scenario(
     conf_env_dir = project_path / "conf" / options.env
     conf_env_dir.mkdir(parents=True, exist_ok=True)
 
+    pipeline_registry_py = options.pipeline_registry_py
+    if options.scenario_folder is not None:
+        for filename in SCENARIO_FOLDER_CONF_FILES:
+            source = options.scenario_folder / filename
+            if source.exists():
+                shutil.copyfile(source, conf_env_dir / filename)
+        pipeline_registry_py = (options.scenario_folder / "pipeline_registry.py").read_text(encoding="utf-8")
+        if (options.scenario_folder / "data").is_dir():
+            shutil.copytree(options.scenario_folder / "data", project_path / "data", dirs_exist_ok=True)
+
     if options.catalog:
         _write_yaml(conf_env_dir / "catalog.yml", options.catalog)
 
@@ -144,9 +172,9 @@ def build_kedro_project_scenario(
 
     if package_dirs:
         package_name = package_dirs[0].name
-        if options.pipeline_registry_py is not None:
+        if pipeline_registry_py is not None:
             pipeline_registry_file = package_dirs[0] / "pipeline_registry.py"
-            pipeline_registry_file.write_text(options.pipeline_registry_py, encoding="utf-8")
+            pipeline_registry_file.write_text(pipeline_registry_py, encoding="utf-8")
 
         # Clear cached modules so updates to the project's pipeline registry are picked up
         sys.modules.pop("kedro.framework.project", None)

@@ -27,7 +27,7 @@ The Kedro-Dagster plugin enables seamless integration between [Kedro](https://ke
   </picture>
 </p>
 
-Currently, Kedro-Dagster supports Kedro versions 0.19.x and 1.x, and Dagster versions 1.10.x, 1.11.x, and 1.12.x.
+Currently, Kedro-Dagster supports Kedro versions 1.x, and Dagster versions 1.10.20 to 1.13.x.
 
 ## What are the features of Kedro-Dagster?
 
@@ -36,7 +36,7 @@ Currently, Kedro-Dagster supports Kedro versions 0.19.x and 1.x, and Dagster ver
 - **Kedro hooks preservation:** Kedro hooks are preserved and called at the appropriate time during pipeline execution, so custom logic (e.g., data validation, logging) continues to work seamlessly.
 - **MLflow compatibility:** Use [Kedro-MLflow](https://github.com/Galileo-Galilei/kedro-mlflow) with Dagster’s [MLflow integration](https://dagster.io/integrations/dagster-mlflow) to track experiments, log models, and register artifacts.
 - **Logger integration:** Unifies Kedro and Dagster logging so logs from Kedro nodes appear in the Dagster UI and are easy to trace and debug. Additionally, provides configuration to customize Dagster run loggers.
-- **(Experimental) Dagster partition support:** Make use of Dagster's partitions to fan-out Kedro nodes acting on partitioned data.
+- **Partitioned jobs and backfills:** Give a Kedro dataset a Dagster partition definition (static, time-window or dynamic), and the nodes that read and write it run once per partition key, in jobs that Dagster can schedule and backfill.
 
 ## How to install Kedro-Dagster?
 

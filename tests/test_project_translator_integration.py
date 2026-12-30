@@ -40,8 +40,10 @@ class TestProjectTranslatorEndToEnd:
         assert location.named_sensors == {}
 
         asset_keys = set(location.named_assets.keys())
-        expected = {"input_ds", "node0", "node1", "node2", "node3", "node4"}
-        assert expected.issubset(asset_keys)
+        # The five nodes are linked by in-memory datasets, so they share one asset, whose only
+        # output is the file-backed dataset `output2_ds`.
+        assert asset_keys == {"node0_set"}
+        assert [key.path for key in location.named_assets["node0_set"].keys] == [[env, "output2_ds"]]
 
         expected_io_manager_key = f"{env}__output2_ds_io_manager"
         assert expected_io_manager_key in location.named_resources
@@ -113,6 +115,7 @@ class TestProjectTranslatorMlflow:
             "kedro.framework.project.pipelines",
             SimpleNamespace(
                 get=lambda name: SimpleNamespace(nodes=[], tags=set()),
+                items=lambda: [],
                 __contains__=lambda self, name: True,
             ),
         )
@@ -125,7 +128,6 @@ class TestProjectTranslatorMlflow:
             self._pipelines = kwargs.get("pipelines", [])
             self._catalog = kwargs.get("catalog")
             self._hook_manager = kwargs.get("hook_manager")
-            self._asset_partitions = kwargs.get("asset_partitions", {})
             self._named_resources = kwargs.get("named_resources", {})
             self._env = kwargs.get("env", "base")
             self._run_id = kwargs.get("run_id", "test_run_id")
@@ -140,7 +142,7 @@ class TestProjectTranslatorMlflow:
         monkeypatch.setattr(NodeTranslator, "to_dagster", lambda self: ({}, {}))
 
         monkeypatch.setattr(CatalogTranslator, "__init__", lambda self, *args, **kwargs: None)
-        monkeypatch.setattr(CatalogTranslator, "to_dagster", lambda self: ({}, {}))
+        monkeypatch.setattr(CatalogTranslator, "to_dagster", lambda self: {})
 
         class MockKedroRunResource(dg.ConfigurableResource):
             def after_context_created_hook(self):
@@ -153,10 +155,13 @@ class TestProjectTranslatorMlflow:
         monkeypatch.setattr(KedroRunTranslator, "__init__", lambda self, *args, **kwargs: None)
         monkeypatch.setattr(KedroRunTranslator, "to_dagster", lambda self, *args, **kwargs: mock_resource)
 
-        monkeypatch.setattr(
-            PipelineTranslator, "__init__", lambda self, *args, **kwargs: setattr(self, "kedro_jobs", {})
-        )
+        monkeypatch.setattr(PipelineTranslator, "__init__", lambda self, *args, **kwargs: None)
         monkeypatch.setattr(PipelineTranslator, "to_dagster", lambda self: {})
+        monkeypatch.setattr(
+            KedroProjectTranslator,
+            "create_partition_plan",
+            lambda self, *args, **kwargs: SimpleNamespace(tracking_sets=(), range_maxima={}),
+        )
 
         monkeypatch.setattr(ExecutorCreator, "__init__", lambda self, *args, **kwargs: None)
         monkeypatch.setattr(ExecutorCreator, "create_executors", lambda self: {})
@@ -207,6 +212,7 @@ class TestProjectTranslatorMlflow:
             "kedro.framework.project.pipelines",
             SimpleNamespace(
                 get=lambda name: SimpleNamespace(nodes=[], tags=set()),
+                items=lambda: [],
                 __contains__=lambda self, name: True,
             ),
         )
@@ -219,7 +225,6 @@ class TestProjectTranslatorMlflow:
             self._pipelines = kwargs.get("pipelines", [])
             self._catalog = kwargs.get("catalog")
             self._hook_manager = kwargs.get("hook_manager")
-            self._asset_partitions = kwargs.get("asset_partitions", {})
             self._named_resources = kwargs.get("named_resources", {})
             self._env = kwargs.get("env", "base")
             self._run_id = kwargs.get("run_id", "test_run_id")
@@ -234,7 +239,7 @@ class TestProjectTranslatorMlflow:
         monkeypatch.setattr(NodeTranslator, "to_dagster", lambda self: ({}, {}))
 
         monkeypatch.setattr(CatalogTranslator, "__init__", lambda self, *args, **kwargs: None)
-        monkeypatch.setattr(CatalogTranslator, "to_dagster", lambda self: ({}, {}))
+        monkeypatch.setattr(CatalogTranslator, "to_dagster", lambda self: {})
 
         class MockKedroRunResource(dg.ConfigurableResource):
             def after_context_created_hook(self):
@@ -247,10 +252,13 @@ class TestProjectTranslatorMlflow:
         monkeypatch.setattr(KedroRunTranslator, "__init__", lambda self, *args, **kwargs: None)
         monkeypatch.setattr(KedroRunTranslator, "to_dagster", lambda self, *args, **kwargs: mock_resource)
 
-        monkeypatch.setattr(
-            PipelineTranslator, "__init__", lambda self, *args, **kwargs: setattr(self, "kedro_jobs", {})
-        )
+        monkeypatch.setattr(PipelineTranslator, "__init__", lambda self, *args, **kwargs: None)
         monkeypatch.setattr(PipelineTranslator, "to_dagster", lambda self: {})
+        monkeypatch.setattr(
+            KedroProjectTranslator,
+            "create_partition_plan",
+            lambda self, *args, **kwargs: SimpleNamespace(tracking_sets=(), range_maxima={}),
+        )
 
         monkeypatch.setattr(ExecutorCreator, "__init__", lambda self, *args, **kwargs: None)
         monkeypatch.setattr(ExecutorCreator, "create_executors", lambda self: {})

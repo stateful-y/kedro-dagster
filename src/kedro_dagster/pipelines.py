@@ -1,9 +1,9 @@
 """Translation of Kedro pipelines to Dagster jobs.
 
 This module contains `kedro_dagster.pipelines.PipelineTranslator`,
-which takes Kedro pipelines and produces fully wired Dagster jobs. It supports
-static fan-out of partitioned nodes, Kedro pipeline hooks fired by the job
-executor, and resource overrides per job."""
+which takes Kedro pipelines and produces fully wired Dagster jobs, with one op
+per Kedro node, Kedro pipeline hooks fired by the job executor, and resource
+overrides per job."""
 
 from logging import getLogger
 from typing import TYPE_CHECKING, Any
@@ -11,50 +11,26 @@ from typing import TYPE_CHECKING, Any
 import dagster as dg
 from kedro.pipeline import Pipeline
 
-from kedro_dagster.execution import KedroJob, with_kedro_hooks
+from kedro_dagster.catalog import KEDRO_MEMORY_IO_MANAGER_KEY
+from kedro_dagster.execution import KedroJob, KedroRuns, with_kedro_hooks
 from kedro_dagster.kedro import KedroRunTranslator
 from kedro_dagster.utils import (
+    _get_op_outputs,
     _is_param_name,
     format_dataset_name,
     format_node_name,
-    format_partition_key,
     get_asset_key_from_dataset_name,
     get_filter_params_dict,
-    get_partition_mapping,
-    is_nothing_asset_name,
-    unformat_asset_name,
 )
 
 if TYPE_CHECKING:
     from kedro.framework.context import KedroContext
     from kedro.io import CatalogProtocol
-    from kedro.pipeline.node import Node
 
+    from kedro_dagster._partitions import PartitionPlan
     from kedro_dagster.config import KedroDagsterConfig
 
 LOGGER = getLogger(__name__)
-
-
-def _get_op_outputs(res: Any) -> dict[str, Any]:
-    """Map output names to the output handles returned by an op invocation in a graph.
-
-    Parameters
-    ----------
-    res : Any
-        Value returned by the op invocation: ``None`` for an op without
-        outputs, one output handle, or a tuple of output handles.
-
-    Returns
-    -------
-    dict[str, Any]
-        Output handles keyed by output name.
-    """
-    if res is None:
-        return {}
-    if hasattr(res, "output_name"):
-        # Single output
-        return {res.output_name: res}
-    return {out_handle.output_name: out_handle for out_handle in res}
 
 
 class PipelineTranslator:
@@ -74,12 +50,12 @@ class PipelineTranslator:
         Kedro environment used for namespacing.
     run_id : str
         Kedro run ID. In Kedro < 1.0, this is called ``session_id``.
-    named_assets : dict[str, AssetsDefinition]
-        Mapping of asset name to asset.
-    asset_partitions : dict[str, Any]
-        Mapping of asset name to partition definitions/mappings.
-    named_op_factories : dict[str, OpDefinition]
-        Mapping of graph-op name to op factory.
+    named_assets : dict[str, AssetSpec | AssetsDefinition]
+        Assets of the code location. A job reads the ``AssetSpec`` of each
+        input that no translated node writes from it.
+    named_ops : dict[str, OpDefinition]
+        Op definition of each node, by op name. Every job uses these
+        definitions, so that two jobs that hold a node share its op.
     named_resources : dict[str, ResourceDefinition]
         Mapping of resource name to resource definition.
     named_executors : dict[str, ExecutorDefinition]
@@ -88,12 +64,17 @@ class PipelineTranslator:
         Mapping of logger name to logger definition.
     enable_mlflow : bool
         Whether MLflow integration is enabled.
+    partition_plan : PartitionPlan or None
+        Result of the load-time partition step: groups, asset plans and resolved mappings.
+    kedro_runs : KedroRuns or None
+        Object that the executors of the jobs read. The translator adds the
+        Kedro data of each job it builds to its ``jobs``. A new object is
+        created when omitted.
 
     Attributes
     ----------
-    kedro_jobs : dict[str, KedroJob]
-        Kedro data of each job built, by Dagster job name. The executors
-        that this translator wraps read it.
+    kedro_runs : KedroRuns
+        The object given as ``kedro_runs``, or the one created.
 
     See Also
     --------
@@ -111,13 +92,14 @@ class PipelineTranslator:
         project_path: str,
         env: str,
         run_id: str,
-        named_assets: dict[str, dg.AssetsDefinition],
-        asset_partitions: dict[str, Any],
-        named_op_factories: dict[str, dg.OpDefinition],
+        named_assets: dict[str, dg.AssetSpec | dg.AssetsDefinition],
+        named_ops: dict[str, dg.OpDefinition],
         named_resources: dict[str, dg.ResourceDefinition],
         named_executors: dict[str, dg.ExecutorDefinition],
         named_loggers: dict[str, dg.LoggerDefinition],
         enable_mlflow: bool,
+        partition_plan: "PartitionPlan | None" = None,
+        kedro_runs: KedroRuns | None = None,
     ):
         self._dagster_config = dagster_config
         self._context = context
@@ -127,131 +109,13 @@ class PipelineTranslator:
         self._run_id = run_id
         self._hook_manager = context._hook_manager
         self._named_assets = named_assets
-        self._asset_partitions = asset_partitions
-        self._named_op_factories = named_op_factories
+        self._named_ops = named_ops
         self._named_resources = named_resources
         self._named_executors = named_executors
         self._named_loggers = named_loggers
         self._enable_mlflow = enable_mlflow
-        self.kedro_jobs: dict[str, KedroJob] = {}
-
-    def _enumerate_partition_keys(self, partitions_def: dg.PartitionsDefinition | None) -> list[str]:
-        """Enumerate partition keys for an asset.
-
-        This method assumes the partition definition has already been validated
-        by ``DagsterPartitionedDataset``. Only ``StaticPartitionsDefinition``
-        should reach here.
-
-        Parameters
-        ----------
-        partitions_def : PartitionsDefinition or None
-            Partitions definition of the asset to enumerate.
-
-        Returns
-        -------
-        list[str]
-            Partition keys.
-
-        See Also
-        --------
-        `kedro_dagster.pipelines.PipelineTranslator._get_node_partition_keys` :
-            Calls this to enumerate keys for partition mapping.
-        `kedro_dagster.datasets.partitioned_dataset.DagsterPartitionedDataset` :
-            Provides the partition definitions enumerated here.
-        """
-        if not partitions_def:
-            return []
-
-        return list(partitions_def.get_partition_keys())
-
-    def _get_node_partition_keys(self, node: "Node") -> dict[str, str]:
-        """Compute downstream partition key per upstream partition for a node.
-
-        Returns a mapping of ``"upstream_asset|partition_key"`` to
-        ``"downstream_asset|partition_key"``. If the node is unpartitioned,
-        returns an empty mapping.
-
-        Parameters
-        ----------
-        node : Node
-            Kedro node to analyze.
-
-        Returns
-        -------
-        dict[str, str]
-            Mapping from upstream to downstream partition keys.
-
-        See Also
-        --------
-        `kedro_dagster.pipelines.PipelineTranslator._enumerate_partition_keys` :
-            Enumerates partition keys for each asset.
-        `kedro_dagster.utils.get_partition_mapping` :
-            Resolves the partition mapping between upstream and downstream.
-        """
-        # Check partitioning consistency among output datasets
-        # Output datasets can be either all partitioned or all non-partitioned (excluding nothing datasets)
-        out_asset_names = [format_dataset_name(dataset_name) for dataset_name in node.outputs]
-        partitioned_out_asset_names = [
-            asset_name for asset_name in out_asset_names if asset_name in self._asset_partitions
-        ]
-        non_partitioned_out_asset_names = [
-            asset_name
-            for asset_name in out_asset_names
-            if asset_name not in self._asset_partitions
-            and not is_nothing_asset_name(self._catalog, unformat_asset_name(asset_name))
-        ]
-
-        if partitioned_out_asset_names and non_partitioned_out_asset_names:
-            partitioned_out_dataset_names = [
-                unformat_asset_name(asset_name) for asset_name in partitioned_out_asset_names
-            ]
-            non_partitioned_out_dataset_names = [
-                unformat_asset_name(asset_name) for asset_name in non_partitioned_out_asset_names
-            ]
-            raise ValueError(
-                f"Node '{node.name}' has mixed partitioned and non-partitioned non-nothing outputs: "
-                f"partitioned={partitioned_out_dataset_names}, non-partitioned, non-nothing={non_partitioned_out_dataset_names}. "
-                "All outputs must be either partitioned or nothing datasets if any output is partitioned."
-            )
-
-        downstream_per_upstream_partition_key: dict[str, str] = {}
-        for out_dataset_name in node.outputs:
-            out_asset_name = format_dataset_name(out_dataset_name)
-            if out_asset_name in self._asset_partitions:
-                out_partitions_def = self._asset_partitions[out_asset_name].get("partitions_def")
-
-            for in_dataset_name in node.inputs:
-                in_asset_name = format_dataset_name(in_dataset_name)
-                if in_asset_name in self._asset_partitions and out_asset_name in self._asset_partitions:
-                    in_partitions_def = self._asset_partitions[in_asset_name].get("partitions_def")
-                    partition_mappings = self._asset_partitions[in_asset_name].get("partition_mappings", None)
-
-                    in_partition_keys = self._enumerate_partition_keys(in_partitions_def)
-                    partition_mapping = get_partition_mapping(
-                        partition_mappings=partition_mappings,
-                        upstream_asset_name=in_dataset_name,
-                        downstream_dataset_names=[out_dataset_name],
-                        config_resolver=self._catalog._config_resolver,
-                    )
-
-                    if partition_mapping is None:
-                        # Identity mapping: same key propagated downstream
-                        partition_mapping = dg.IdentityPartitionMapping()
-
-                    for in_partition_key in in_partition_keys:
-                        mapped_downstream_key = partition_mapping.get_downstream_partitions_for_partitions(
-                            upstream_partitions_subset=in_partitions_def.empty_subset().with_partition_keys([
-                                in_partition_key
-                            ]),
-                            upstream_partitions_def=in_partitions_def,
-                            downstream_partitions_def=out_partitions_def,
-                        )[0]
-                        mapped_downstream_key = list(mapped_downstream_key)[0]
-                        downstream_per_upstream_partition_key[f"{in_asset_name}|{in_partition_key}"] = (
-                            f"{out_asset_name}|{mapped_downstream_key}"
-                        )
-
-        return downstream_per_upstream_partition_key
+        self._partition_plan = partition_plan
+        self.kedro_runs = kedro_runs if kedro_runs is not None else KedroRuns()
 
     def translate_pipeline(
         self,
@@ -263,16 +127,11 @@ class PipelineTranslator:
         logger_defs: dict[str, dg.LoggerDefinition] | None = None,
         loggers_config: dict[str, Any] | None = None,
     ) -> dg.JobDefinition:
-        """Translate a Kedro pipeline into a Dagster job with partition support.
+        """Translate a Kedro pipeline into a Dagster job with one op per node.
 
-        This method implements static fan-out for partitioned datasets:
-
-        - Nodes with partitioned outputs/inputs are cloned for each partition
-          key.
-        - Partition mappings define relationships between upstream and
-          downstream partitions.
-        - Identity mapping is used by default (same partition key across
-          assets).
+        The job takes the partition definition of its nodes' group from the
+        load-time partition step, so a run of a keyed job covers one key,
+        or the keys of a range when it is a range run.
 
         Parameters
         ----------
@@ -286,7 +145,7 @@ class PipelineTranslator:
             Name of the job.
         executor_def : ExecutorDefinition or None, optional
             Executor definition. It is wrapped with
-            `kedro_dagster.execution.with_kedro_hooks` and ``kedro_jobs`` so
+            `kedro_dagster.execution.with_kedro_hooks` and ``kedro_runs`` so
             that the job fires the Kedro pipeline hooks. ``None`` lets the
             job use the executor of ``dg.Definitions``.
         logger_defs : dict[str, LoggerDefinition] or None, optional
@@ -297,7 +156,7 @@ class PipelineTranslator:
         Returns
         -------
         JobDefinition
-            Dagster job definition with partition-aware ops.
+            Dagster job definition.
 
         See Also
         --------
@@ -317,23 +176,30 @@ class PipelineTranslator:
             for dataset_name in pipeline.inputs():
                 asset_name = format_dataset_name(dataset_name)
                 if not _is_param_name(dataset_name):
-                    # External assets first
-                    if asset_name in self._named_assets:
-                        materialized_in_assets[asset_name] = self._named_assets[asset_name]
+                    # The specification of a dataset that no translated node writes, or else the
+                    # key and the IO manager of the dataset.
+                    spec = self._named_assets.get(asset_name)
+                    if isinstance(spec, dg.AssetSpec):
+                        materialized_in_assets[asset_name] = spec
                     else:
                         asset_key = get_asset_key_from_dataset_name(dataset_name, self._env)
+                        io_manager_key = f"{self._env}__{asset_name}_io_manager"
+                        if io_manager_key not in self._named_resources:
+                            # An in-memory input has no Kedro IO manager. Its value goes through
+                            # kedro_memory_io_manager when it is registered, as in the node ops.
+                            io_manager_key = (
+                                KEDRO_MEMORY_IO_MANAGER_KEY
+                                if KEDRO_MEMORY_IO_MANAGER_KEY in self._named_resources
+                                else "io_manager"
+                            )
                         materialized_in_assets[asset_name] = dg.AssetSpec(key=asset_key).with_io_manager_key(
-                            f"{self._env}__{asset_name}_io_manager"
+                            io_manager_key
                         )
-
-            partitioned_out_assets: dict[str, dict[str, Any]] = {}
 
             # Iterate in topological order over layers of the pipeline
             for layer in pipeline.grouped_nodes:
                 for node in layer:
-                    downstream_per_upstream_partition_key = self._get_node_partition_keys(node)
-
-                    op_name = format_node_name(node.name) + "_graph"
+                    op_name = format_node_name(node.name)
 
                     inputs_kwargs: dict[str, Any] = {}
                     for in_dataset_name in node.inputs:
@@ -344,54 +210,16 @@ class PipelineTranslator:
                         if in_asset_name in materialized_in_assets:
                             inputs_kwargs[in_asset_name] = materialized_in_assets[in_asset_name]
 
-                    if not downstream_per_upstream_partition_key:
-                        # Unpartitioned single invocation
-                        base_op = self._named_op_factories[op_name]()
+                    res = self._named_ops[op_name](**inputs_kwargs)
 
-                        partition_keys_per_in_asset_names = {}
-                        for asset_name, asset_partitions_val in partitioned_out_assets.items():
-                            dataset_name = unformat_asset_name(asset_name)
-                            if asset_name in base_op.ins and is_nothing_asset_name(self._catalog, dataset_name):
-                                partition_keys_per_in_asset_names[asset_name] = [
-                                    format_partition_key(partition_key) for partition_key in asset_partitions_val
-                                ]
-                                for partition_key, asset_partition_val in asset_partitions_val.items():
-                                    formatted_partition_key = format_partition_key(partition_key)
-                                    inputs_kwargs[asset_name + f"__{formatted_partition_key}"] = asset_partition_val
+                    materialized_out_assets_op = _get_op_outputs(res)
 
-                        op = self._named_op_factories[op_name](
-                            partition_keys_per_in_asset_names=partition_keys_per_in_asset_names,
-                        )
-                        res = op(**inputs_kwargs)
+                    for out_dataset in node.outputs:
+                        out_asset_name = format_dataset_name(out_dataset)
+                        out_asset = materialized_out_assets_op.get(out_asset_name)
 
-                        materialized_out_assets_op = _get_op_outputs(res)
-
-                        for out_dataset in node.outputs:
-                            out_asset_name = format_dataset_name(out_dataset)
-                            out_asset = materialized_out_assets_op.get(out_asset_name)
-
-                            if out_asset is not None:
-                                materialized_in_assets[out_asset_name] = out_asset
-                        continue
-
-                    # Partitioned: fan out node execution per partition key
-                    for (
-                        in_asset_partition_key,
-                        out_asset_partition_key,
-                    ) in downstream_per_upstream_partition_key.items():
-                        op_partition_keys = {
-                            "upstream_partition_key": in_asset_partition_key,
-                            "downstream_partition_key": out_asset_partition_key,
-                        }
-                        op = self._named_op_factories[op_name](partition_keys=op_partition_keys)
-
-                        res = op(**inputs_kwargs)
-
-                        materialized_out_assets_op = _get_op_outputs(res)
-
-                        out_partition_key = out_asset_partition_key.split("|")[1]
-                        for out_asset_name, out_asset in materialized_out_assets_op.items():
-                            partitioned_out_assets.setdefault(out_asset_name, {})[out_partition_key] = out_asset
+                        if out_asset is not None:
+                            materialized_in_assets[out_asset_name] = out_asset
 
         kedro_run_translator = KedroRunTranslator(
             context=self._context,
@@ -414,6 +242,10 @@ class PipelineTranslator:
                     f"{self._env}__{asset_name}_io_manager"
                 ]
 
+        # The values of in-memory datasets pass between the ops through this IO manager.
+        if KEDRO_MEMORY_IO_MANAGER_KEY in self._named_resources:
+            resource_defs[KEDRO_MEMORY_IO_MANAGER_KEY] = self._named_resources[KEDRO_MEMORY_IO_MANAGER_KEY]
+
         # Expose mlflow resource only if provided
         if "mlflow" in self._named_resources:
             resource_defs |= {"mlflow": self._named_resources["mlflow"]}
@@ -421,21 +253,27 @@ class PipelineTranslator:
         # A job without an executor uses the executor passed to `dg.Definitions`,
         # which `definitions.py` wraps with `with_kedro_hooks`.
         if executor_def is not None:
-            executor_def = with_kedro_hooks(executor_def, self.kedro_jobs)
+            executor_def = with_kedro_hooks(executor_def, self.kedro_runs)
+
+        partitions_def = None
+        if self._partition_plan is not None:
+            partitions_def = self._partition_plan.job_partitions.get(job_name)
 
         job = pipeline_graph.to_job(
             name=f"{self._env}__{job_name}",
             resource_defs=resource_defs,
             executor_def=executor_def,
+            partitions_def=partitions_def,
             logger_defs=logger_defs,
             config=loggers_config,
         )
 
-        self.kedro_jobs[job.name] = KedroJob(
+        self.kedro_runs.jobs[job.name] = KedroJob(
             kedro_run=kedro_run_resource,
             pipeline=pipeline,
             hook_manager=self._hook_manager,
             catalog=self._catalog,
+            partitions_def=partitions_def,
         )
 
         return job

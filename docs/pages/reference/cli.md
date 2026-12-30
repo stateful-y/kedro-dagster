@@ -16,7 +16,7 @@ kedro dagster init [OPTIONS]
 |------|-------------|
 | `conf/<env>/dagster.yml` | Dagster run parametrization for Kedro-Dagster |
 | `src/<package>/definitions.py` | Dagster `Definitions` entry point |
-| `dg.toml` | Dagster `dg` CLI configuration (Dagster >= 1.10.6 only) |
+| `dg.toml` | Dagster `dg` CLI configuration |
 
 ### Options
 
@@ -48,8 +48,7 @@ kedro dagster init -e base --force --silent
 
 Launch the Dagster developer UI for the current Kedro project. Bootstraps the project, resolves the Dagster `definitions.py`, and starts the Dagster web server.
 
-!!! note "Dagster >= 1.10.6"
-    With Dagster 1.10.6+, `dev` is a proxy to `dg dev` and inherits its options. The table below documents the legacy (< 1.10.6) options. For newer versions, run `kedro dagster dev --help` to see all available flags.
+`dev` is a proxy to `dg dev`. It adds `--env/-e` and passes the other options to `dg dev`. The table below lists the common ones. Run `kedro dagster dev --help` to see all of them.
 
 ```text
 kedro dagster dev [OPTIONS]
@@ -61,10 +60,10 @@ kedro dagster dev [OPTIONS]
 |--------|-------|-------------|---------|
 | `--env` | `-e` | Kedro configuration environment to load | `local` |
 | `--log-level` | | Log verbosity: `debug`, `info`, `warning`, `error`, `critical` | |
-| `--log-format` | | Output format: `color`, `json`, `default` | |
+| `--log-format` | | Output format: `colored`, `json`, `rich` | |
 | `--port` | `-p` | HTTP port to bind the Dagster web UI | |
 | `--host` | `-h` | Interface or IP to bind (e.g., `127.0.0.1`, `0.0.0.0`) | |
-| `--live-data-poll-rate` | | Polling interval in seconds for live data | |
+| `--live-data-poll-rate` | | Interval in milliseconds at which the UI polls for asset data | |
 
 ### Environment Variables
 
@@ -87,15 +86,14 @@ kedro dagster dev --port 3000
 
 ---
 
-## `kedro dagster list-defs`
+## `kedro dagster list defs`
 
-!!! note "Dagster >= 1.10.6"
-    Available only with Dagster 1.10.6+. Proxies to `dg list-defs` within the Kedro project context.
+Proxies to `dg list defs` within the Kedro project context.
 
 List Dagster definitions (assets, jobs, schedules, sensors) discovered in the project.
 
 ```text
-kedro dagster list-defs [OPTIONS] [ARGS]...
+kedro dagster list defs [OPTIONS] [ARGS]...
 ```
 
 ### Options
@@ -104,16 +102,16 @@ kedro dagster list-defs [OPTIONS] [ARGS]...
 |--------|-------|-------------|---------|
 | `--env` | `-e` | Kedro configuration environment to use | `local` |
 
-All additional arguments and options are forwarded to the underlying `dg list-defs` command.
+All additional arguments and options are forwarded to the underlying `dg list defs` command.
 
 ### Examples
 
 ```bash
 # List all definitions
-kedro dagster list-defs
+kedro dagster list defs
 
 # List definitions for a specific environment
-kedro dagster list-defs -e production
+kedro dagster list defs -e production
 ```
 
 ---
@@ -166,7 +164,7 @@ kedro dagster list-patterns -e staging
 
 ## Proxied `dg` Commands
 
-With Dagster >= 1.10.6, all commands from the `dg` CLI are available under `kedro dagster`. Each proxied command receives an additional `--env/-e` option to specify the Kedro environment. All other arguments are forwarded to the underlying `dg` command.
+All commands from the `dg` CLI are available under `kedro dagster`. Each proxied command receives an additional `--env/-e` option to specify the Kedro environment. All other arguments are forwarded to the underlying `dg` command.
 
 Run `kedro dagster --help` to see the full list of available commands for your Dagster version.
 

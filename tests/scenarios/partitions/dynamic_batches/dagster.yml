@@ -1,0 +1,7 @@
+jobs:
+  split_batches:
+    pipeline:
+      pipeline_name: split
+  clean_batches:
+    pipeline:
+      pipeline_name: clean

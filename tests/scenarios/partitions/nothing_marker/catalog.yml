@@ -1,0 +1,43 @@
+raw_sales:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/01_raw/sales/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.DailyPartitionsDefinition
+    start_date: "2024-01-01"
+
+clean_sales:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/02_intermediate/sales/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.DailyPartitionsDefinition
+    start_date: "2024-01-01"
+
+sales_checked:
+  type: kedro_dagster.DagsterNothingDataset
+
+published_sales:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/08_reporting/published_sales/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.DailyPartitionsDefinition
+    start_date: "2024-01-01"
+
+archive:
+  type: pandas.CSVDataset
+  filepath: data/01_raw/archive.csv
+
+archive_copy:
+  type: pandas.CSVDataset
+  filepath: data/08_reporting/archive_copy.csv
+
+archive_exported:
+  type: kedro_dagster.DagsterNothingDataset

@@ -17,6 +17,9 @@ from kedro_dagster.dagster import ExecutorCreator, LoggerCreator
 from kedro_dagster.execution import with_kedro_hooks
 from kedro_dagster.nodes import NodeTranslator
 from kedro_dagster.pipelines import PipelineTranslator
+from kedro_dagster.translator import KedroProjectTranslator
+
+from .scenarios.project_factory import KedroProjectOptions
 
 
 @pytest.mark.parametrize("env", ["base", "local"])
@@ -39,20 +42,19 @@ def test_pipeline_translator_to_dagster_with_executor(env, request):
         hook_manager=context._hook_manager,
         env=env,
     )
-    named_io_managers, asset_partitions = catalog_translator.to_dagster()
+    named_io_managers = catalog_translator.to_dagster()
 
     # Nodes -> op factories and assets
     node_translator = NodeTranslator(
         pipelines=[default_pipeline],
         catalog=context.catalog,
         hook_manager=context._hook_manager,
-        asset_partitions=asset_partitions,
         named_resources=named_io_managers,
         env=env,
         run_id=session.session_id,
     )
     # Obtain op factories and assets via the NodeTranslator API
-    named_op_factories, named_assets = node_translator.to_dagster()
+    named_ops, named_assets = node_translator.to_dagster()
 
     # Executors from config
     executor_creator = ExecutorCreator(dagster_config=dagster_config)
@@ -71,8 +73,7 @@ def test_pipeline_translator_to_dagster_with_executor(env, request):
         project_path=str(project_path),
         env=env,
         named_assets=named_assets,
-        asset_partitions=asset_partitions,
-        named_op_factories=named_op_factories,
+        named_ops=named_ops,
         named_resources={**named_io_managers, "io_manager": dg.fs_io_manager},
         named_executors=named_executors,
         named_loggers=named_loggers,
@@ -86,75 +87,13 @@ def test_pipeline_translator_to_dagster_with_executor(env, request):
     # The configured executor is wrapped so that it fires the pipeline hooks
     executor_def = jobs["default"].executor_def
     assert executor_def.name == "in_process"
-    assert with_kedro_hooks(executor_def, {}) is executor_def
+    assert with_kedro_hooks(executor_def, pipeline_translator.kedro_runs) is executor_def
 
     # The translator keeps the Kedro data of the job for the executor wrapper
-    registered = pipeline_translator.kedro_jobs[jobs["default"].name]
+    registered = pipeline_translator.kedro_runs.jobs[jobs["default"].name]
     assert registered.hook_manager is context._hook_manager
     assert registered.catalog is pipeline_translator._catalog
     assert registered.kedro_run.pipeline_name == "__default__"
-
-
-@pytest.mark.parametrize("env", ["base", "local"])
-def test_partitioned_job_has_one_op_per_partition_and_no_hook_ops(env, request):
-    """A partitioned node becomes one op per partition, and the job has no pipeline hook op."""
-    options = request.getfixturevalue(f"kedro_project_partitioned_intermediate_output2_{env}")
-    project_path = options.project_path
-
-    bootstrap_project(project_path)
-    session = KedroSession.create(project_path=project_path, env=env)
-    context = session.load_context()
-
-    dagster_config = get_dagster_config(context)
-
-    default_pipeline = pipelines.get("__default__")
-
-    catalog_translator = CatalogTranslator(
-        catalog=context.catalog,
-        pipelines=[default_pipeline],
-        hook_manager=context._hook_manager,
-        env=env,
-    )
-    named_io_managers, asset_partitions = catalog_translator.to_dagster()
-
-    node_translator = NodeTranslator(
-        pipelines=[default_pipeline],
-        catalog=context.catalog,
-        hook_manager=context._hook_manager,
-        asset_partitions=asset_partitions,
-        named_resources={**named_io_managers, "io_manager": dg.fs_io_manager},
-        env=env,
-        run_id=session.session_id,
-    )
-    named_op_factories, named_assets = node_translator.to_dagster()
-
-    executor_creator = ExecutorCreator(dagster_config=dagster_config)
-    named_executors = executor_creator.create_executors()
-
-    logger_creator = LoggerCreator(dagster_config=dagster_config)
-    named_loggers = logger_creator.create_loggers()
-
-    pipeline_translator = PipelineTranslator(
-        dagster_config=dagster_config,
-        context=context,
-        catalog=context.catalog,
-        project_path=str(project_path),
-        env=env,
-        named_assets=named_assets,
-        asset_partitions=asset_partitions,
-        named_op_factories=named_op_factories,
-        named_resources={**named_io_managers, "io_manager": dg.fs_io_manager},
-        named_executors=named_executors,
-        named_loggers=named_loggers,
-        enable_mlflow=False,
-        run_id=session.session_id,
-    )
-    jobs = pipeline_translator.to_dagster()
-    job = jobs["default"]
-
-    node_names = {nd.name for nd in job.all_node_defs}
-    assert {"node2__p1", "node2__p2"} <= node_names
-    assert not any("pipeline_run_hook" in name for name in node_names)
 
 
 @pytest.mark.parametrize(
@@ -162,10 +101,6 @@ def test_partitioned_job_has_one_op_per_partition_and_no_hook_ops(env, request):
     [
         "kedro_project_exec_filebacked_base",
         "kedro_project_exec_filebacked_local",
-        "kedro_project_partitioned_intermediate_output2_base",
-        "kedro_project_partitioned_intermediate_output2_local",
-        "kedro_project_partitioned_static_mapping_base",
-        "kedro_project_partitioned_static_mapping_local",
         "kedro_project_multiple_inputs_base",
         "kedro_project_multiple_inputs_local",
         "kedro_project_multiple_outputs_tuple_base",
@@ -199,20 +134,19 @@ def test_pipeline_translator_builds_jobs_for_scenarios(request, env_fixture):
         hook_manager=context._hook_manager,
         env=env,
     )
-    named_io_managers, asset_partitions = catalog_translator.to_dagster()
+    named_io_managers = catalog_translator.to_dagster()
 
     # Nodes -> op factories and assets via the NodeTranslator
     node_translator = NodeTranslator(
         pipelines=[default_pipeline],
         catalog=context.catalog,
         hook_manager=context._hook_manager,
-        asset_partitions=asset_partitions,
         named_resources={**named_io_managers, "io_manager": dg.fs_io_manager},
         env=env,
         run_id=session.session_id,
     )
 
-    named_op_factories, named_assets = node_translator.to_dagster()
+    named_ops, named_assets = node_translator.to_dagster()
 
     # Executors from config
     executor_creator = ExecutorCreator(dagster_config=dagster_config)
@@ -230,8 +164,7 @@ def test_pipeline_translator_builds_jobs_for_scenarios(request, env_fixture):
         project_path=str(project_path),
         env=env,
         named_assets=named_assets,
-        asset_partitions=asset_partitions,
-        named_op_factories=named_op_factories,
+        named_ops=named_ops,
         named_resources={**named_io_managers, "io_manager": dg.fs_io_manager},
         named_executors=named_executors,
         named_loggers=named_loggers,
@@ -291,8 +224,7 @@ def _make_translator_with(mocker, named_loggers=None, named_executors=None):
         env="dev",
         run_id="rid",
         named_assets={},
-        asset_partitions={},
-        named_op_factories={},
+        named_ops={},
         named_resources={},
         named_executors=({} if named_executors is None else named_executors),
         named_loggers=({} if named_loggers is None else named_loggers),
@@ -543,8 +475,7 @@ def test_pipeline_translator_to_dagster_with_no_jobs_configured(mocker):
         env="test",
         run_id="test-run",
         named_assets={},
-        asset_partitions={},
-        named_op_factories={},
+        named_ops={},
         named_resources={},
         named_executors={},
         named_loggers={},
@@ -557,3 +488,47 @@ def test_pipeline_translator_to_dagster_with_no_jobs_configured(mocker):
     assert result == {}
     assert isinstance(result, dict)
     assert len(result) == 0
+
+
+SHARED_NODE_REGISTRY = """
+from kedro.pipeline import Pipeline, node
+
+
+def identity(arg):
+    return arg
+
+
+def register_pipelines():
+    pipeline = Pipeline([
+        node(identity, "raw", "cleaned", name="clean"),
+        node(identity, "cleaned", "scored", name="score"),
+    ])
+    return {"__default__": pipeline}
+"""
+
+
+def test_two_jobs_that_select_one_node_share_its_op(project_scenario_factory):
+    """Task 9.14: every job graph and the asset graph use the one op definition of a node, so the location loads."""
+    catalog = {
+        name: {"type": "pandas.CSVDataset", "filepath": f"data/{name}.csv"} for name in ("raw", "cleaned", "scored")
+    }
+    jobs = {
+        "clean_only": {"pipeline": {"pipeline_name": "__default__", "node_names": ["clean"]}},
+        "everything": {"pipeline": {"pipeline_name": "__default__"}},
+    }
+    options = project_scenario_factory(
+        KedroProjectOptions(catalog=catalog, dagster={"jobs": jobs}, pipeline_registry_py=SHARED_NODE_REGISTRY),
+        project_name="two-jobs-one-node",
+    )
+    location = KedroProjectTranslator(project_path=options.project_path, env=options.env).to_dagster()
+    definitions = dg.Definitions(
+        assets=list(location.named_assets.values()),
+        jobs=list(location.named_jobs.values()),
+        resources=location.named_resources,
+    )
+
+    clean_only = definitions.get_job_def("base__clean_only")
+    everything = definitions.get_job_def("base__everything")
+    clean_op = clean_only.graph.node_named("clean").definition
+    assert everything.graph.node_named("clean").definition is clean_op
+    assert location.named_assets["clean_set"].node_def.node_named("clean").definition is clean_op

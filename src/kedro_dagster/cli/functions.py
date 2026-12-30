@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import click
 
+from kedro_dagster.config.models import SCHEDULE_OFFSET_FIELDS
 from kedro_dagster.utils import DAGSTER_VERSION, find_kedro_project, write_jinja_template
 
 if TYPE_CHECKING:
@@ -166,10 +167,19 @@ def _load_config_and_pipelines(env: str) -> tuple["KedroDagsterConfig", dict[str
 
 
 def _format_schedule(schedule: "ScheduleOptions | str") -> str:
-    """Render a job's schedule (named reference or inline options) for display."""
+    """Render a job's schedule (named reference or inline options) for display.
+
+    An inline schedule shows its cron expression, or else its offset fields,
+    for example ``hour_of_day=2``.
+    """
     if isinstance(schedule, str):
         return schedule
-    return getattr(schedule, "cron_schedule", None) or "<inline>"
+    if schedule.cron_schedule is not None:
+        return schedule.cron_schedule
+    offsets = [
+        f"{name}={getattr(schedule, name)}" for name in SCHEDULE_OFFSET_FIELDS if getattr(schedule, name) is not None
+    ]
+    return ",".join(offsets) or "<inline>"
 
 
 def resolve_job_patterns(env: str) -> None:

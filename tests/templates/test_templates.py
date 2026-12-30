@@ -31,7 +31,6 @@ def test_definitions_template_is_valid_python_and_contains_expected_constructs()
         "translator = KedroProjectTranslator(",
         "translator.to_dagster()",
         "dg.Definitions(",
-        "io_manager",
         "multiprocess_executor",
         "default_executor =",
     ]

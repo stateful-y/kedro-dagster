@@ -13,6 +13,7 @@ from hypothesis.database import DirectoryBasedExampleDatabase
 from kedro.framework import project as _kedro_project
 from pytest import fixture
 
+from .scenarios.execution import DEFAULT_EXECUTOR, add_mlflow, write_defs
 from .scenarios.kedro_projects import (
     dagster_executors_config,
     make_jobs_config,
@@ -25,12 +26,14 @@ from .scenarios.kedro_projects import (
     options_no_dagster_config,
     options_no_outputs_node,
     options_nothing_assets,
-    options_partitioned_identity_mapping,
-    options_partitioned_intermediate_output2,
-    options_partitioned_static_mapping,
     options_spaceflights_quickstart,
 )
 from .scenarios.project_factory import KedroProjectOptions, build_kedro_project_scenario
+
+# Every folder under scenarios/partitions holds a `pipeline_registry.py`, and pytest
+# refuses two modules of the same name under --doctest-modules. The folders are data
+# that the scenario factory copies into a project, not test modules.
+collect_ignore_glob = ["scenarios/partitions/*"]
 
 # Hypothesis remembers failing examples so a rerun replays them first. That example
 # database defaults to `.hypothesis/` at the repo root; this puts it under
@@ -144,6 +147,70 @@ def project_scenario_factory(temp_directory) -> Callable[[KedroProjectOptions], 
     return _factory
 
 
+@fixture
+def instance(tmp_path):
+    """Temporary Dagster instance whose storage lives in the test's `tmp_path`."""
+    import dagster as dg
+
+    dagster_home = tmp_path / "dagster_home"
+    dagster_home.mkdir()
+    with dg.instance_for_test(temp_dir=str(dagster_home)) as dagster_instance:
+        yield dagster_instance
+
+
+@fixture
+def backfill(tmp_path):
+    """Backfill runner on a temporary instance with a synchronous run launcher.
+
+    `backfill.run(defs_file, keys, job_name=...)` or `backfill.run(defs_file, keys,
+    asset_keys=[...])` launches a backfill, runs the backfill daemon's iteration until
+    the backfill finishes, and returns its runs. `backfill.instance` is the instance.
+    """
+    import dagster as dg
+
+    from .scenarios.backfill import SYNC_RUN_LAUNCHER, BackfillRunner
+
+    dagster_home = tmp_path / "backfill_dagster_home"
+    dagster_home.mkdir()
+    with dg.instance_for_test(temp_dir=str(dagster_home), overrides=SYNC_RUN_LAUNCHER) as dagster_instance:
+        yield BackfillRunner(dagster_instance)
+
+
+@fixture
+def defs_writer(tmp_path):
+    """Return a callable that writes a reconstructable definitions file for a project.
+
+    The callable takes the project path and the keyword arguments of
+    `tests.scenarios.execution.write_defs`, and writes into the test's `tmp_path`.
+    Read the recorded hook calls with `hook_records` and `hook_names` of that module.
+    """
+
+    def _write(project_path: Path, executor: str = DEFAULT_EXECUTOR, **kwargs):
+        return write_defs(project_path, tmp_path, executor=executor, **kwargs)
+
+    return _write
+
+
+@fixture
+def mlflow_tracking(tmp_path, monkeypatch):
+    """Return a callable that adds kedro-mlflow to a project the scenario factory built.
+
+    The callable takes the project options and returns the tracking URI. Tests that
+    use it are skipped when kedro-mlflow or dagster-mlflow is not installed. A
+    definitions file for such a project is written with `disable_plugins=False`.
+    """
+    import pytest
+
+    pytest.importorskip("kedro_mlflow")
+    pytest.importorskip("dagster_mlflow")
+    monkeypatch.setenv("MLFLOW_DISABLE_AGENT_HINT", "1")
+
+    def _add(options: KedroProjectOptions) -> str:
+        return add_mlflow(options, tmp_path)
+
+    return _add
+
+
 # Convenience fixtures: one Kedro project per scenario, each with a unique project_name
 
 
@@ -163,54 +230,6 @@ def kedro_project_exec_filebacked_base(project_scenario_factory) -> KedroProject
 def kedro_project_exec_filebacked_local(project_scenario_factory) -> KedroProjectOptions:
     return project_scenario_factory(
         options_exec_filebacked(env="local"), project_name="kedro-project-exec-filebacked-local"
-    )
-
-
-@fixture(scope="function")
-def kedro_project_partitioned_intermediate_output2_base(project_scenario_factory) -> KedroProjectOptions:
-    return project_scenario_factory(
-        options_partitioned_intermediate_output2(env="base"),
-        project_name="kedro-project-partitioned-intermediate-output2",
-    )
-
-
-@fixture(scope="function")
-def kedro_project_partitioned_intermediate_output2_local(project_scenario_factory) -> KedroProjectOptions:
-    return project_scenario_factory(
-        options_partitioned_intermediate_output2(env="local"),
-        project_name="kedro-project-partitioned-intermediate-output2-local",
-    )
-
-
-@fixture(scope="function")
-def kedro_project_partitioned_identity_mapping_base(project_scenario_factory) -> KedroProjectOptions:
-    return project_scenario_factory(
-        options_partitioned_identity_mapping(env="base"),
-        project_name="kedro-project-partitioned-identity-mapping",
-    )
-
-
-@fixture(scope="function")
-def kedro_project_partitioned_identity_mapping_local(project_scenario_factory) -> KedroProjectOptions:
-    return project_scenario_factory(
-        options_partitioned_identity_mapping(env="local"),
-        project_name="kedro-project-partitioned-identity-mapping-local",
-    )
-
-
-@fixture(scope="function")
-def kedro_project_partitioned_static_mapping_base(project_scenario_factory) -> KedroProjectOptions:
-    return project_scenario_factory(
-        options_partitioned_static_mapping(env="base"),
-        project_name="kedro-project-partitioned-static-mapping",
-    )
-
-
-@fixture(scope="function")
-def kedro_project_partitioned_static_mapping_local(project_scenario_factory) -> KedroProjectOptions:
-    return project_scenario_factory(
-        options_partitioned_static_mapping(env="local"),
-        project_name="kedro-project-partitioned-static-mapping-local",
     )
 
 
@@ -312,20 +331,6 @@ def kedro_project_multiple_outputs_dict_local(project_scenario_factory) -> Kedro
 
 
 @fixture(scope="function")
-def kedro_project_exec_filebacked_output2_memory_base(project_scenario_factory) -> KedroProjectOptions:
-    opts = options_exec_filebacked(env="base")
-    opts.catalog["output2_ds"] = {"type": "MemoryDataset"}
-    return project_scenario_factory(opts, project_name="kedro-project-exec-filebacked-output2-memory-base")
-
-
-@fixture(scope="function")
-def kedro_project_exec_filebacked_output2_memory_local(project_scenario_factory) -> KedroProjectOptions:
-    opts = options_exec_filebacked(env="local")
-    opts.catalog["output2_ds"] = {"type": "MemoryDataset"}
-    return project_scenario_factory(opts, project_name="kedro-project-exec-filebacked-output2-memory-local")
-
-
-@fixture(scope="function")
 def kedro_project_multi_executors_base(project_scenario_factory) -> KedroProjectOptions:
     dagster_cfg = {
         "executors": dagster_executors_config(),
@@ -353,8 +358,6 @@ def kedro_project_scenario_env(request, project_scenario_factory) -> KedroProjec
     # Map keys to option builders
     builder_map = {
         "exec_filebacked": options_exec_filebacked,
-        "partitioned_intermediate_output2": options_partitioned_intermediate_output2,
-        "partitioned_static_mapping": options_partitioned_static_mapping,
         "multiple_inputs": options_multiple_inputs,
         "multiple_outputs_tuple": options_multiple_outputs_tuple,
         "multiple_outputs_dict": options_multiple_outputs_dict,

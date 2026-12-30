@@ -1,0 +1,9 @@
+raw_sales:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/01_raw/sales/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.DailyPartitionsDefinition
+    start_date: "2024-01-01"

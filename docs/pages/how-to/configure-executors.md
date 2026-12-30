@@ -11,7 +11,7 @@ This guide shows you how to configure different execution backends for your Dags
 
 Executors are defined in `conf/<env>/dagster.yml` under the `executors` key. Each job references an executor by name. If no executor is specified, the job uses the executor passed to `dg.Definitions` in `definitions.py`.
 
-Kedro pipeline hooks (`before_pipeline_run`, `after_pipeline_run`, `on_pipeline_error`) fire from the executor. Executors defined in `dagster.yml` are wrapped with [`with_kedro_hooks`](../api/generated/kedro_dagster.execution.with_kedro_hooks.md) automatically. If you change the executor passed to `dg.Definitions`, keep it wrapped, with the Kedro data of the jobs from the code location:
+Kedro pipeline hooks (`before_pipeline_run`, `after_pipeline_run`, `on_pipeline_error`) fire from the executor. Executors defined in `dagster.yml` are wrapped with [`with_kedro_hooks`](../api/generated/kedro_dagster.execution.with_kedro_hooks.md) automatically. If you change the executor passed to `dg.Definitions`, keep it wrapped, with the `KedroRuns` object of the code location:
 
 ```python
 from kedro_dagster import with_kedro_hooks
@@ -20,7 +20,7 @@ defs = dg.Definitions(
     ...,
     executor=with_kedro_hooks(
         dg.multiprocess_executor.configured({"max_concurrent": 4}),
-        dagster_code_location.kedro_jobs,
+        dagster_code_location.kedro_runs,
     ),
 )
 ```
@@ -65,6 +65,18 @@ executors:
 ```
 
 Set `max_concurrent` to the number of CPU cores available or tune based on memory constraints.
+
+## Store in-memory values where every step can reach them
+
+The Docker, Kubernetes and Celery executors below run each step on another host or container, and so does the Dask executor when it connects to a remote scheduler. The value of a `MemoryDataset` then has to be stored where the step that reads it can find it. Before you use one of these executors, set `memory_storage.base_path` in `dagster.yml` to storage that every step can reach:
+
+```yaml
+memory_storage:
+  base_path: s3://my-bucket/kedro-dagster/memory
+  credentials: memory_store  # optional: an entry of credentials.yml
+```
+
+Without it, a step that reads an in-memory value fails with a message that names the dataset and `memory_storage.base_path`. See [Memory storage](../reference/configuration.md#memory-storage) for the fields and the `credentials.yml` entry.
 
 ## Docker executor
 

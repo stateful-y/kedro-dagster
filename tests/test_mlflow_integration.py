@@ -64,7 +64,6 @@ class TestMlflowConfig:
             catalog=DataCatalog(),
             hook_manager=mocker.Mock(),
             run_id="test_run_config",
-            asset_partitions={},
             named_resources={},
             env="base",
             mlflow_config=mock_config,
@@ -79,7 +78,6 @@ class TestMlflowConfig:
             catalog=DataCatalog(),
             hook_manager=mocker.Mock(),
             run_id="test_run_none",
-            asset_partitions={},
             named_resources={},
             env="base",
             mlflow_config=None,
@@ -98,7 +96,6 @@ class TestMlflowConfig:
             catalog=simple_catalog,
             hook_manager=mocker.Mock(),
             run_id="test_run_123",
-            asset_partitions={},
             named_resources={},
             env="base",
             mlflow_config=mock_config,
@@ -123,7 +120,6 @@ class TestMlflowExecution:
             catalog=simple_catalog,
             hook_manager=mocker.Mock(),
             run_id="test_run_no_mlflow",
-            asset_partitions={},
             named_resources={},
             env="base",
             mlflow_config=SimpleNamespace(ui=SimpleNamespace(host="localhost", port=5000)),
@@ -132,7 +128,7 @@ class TestMlflowExecution:
         test_node = simple_pipeline.nodes[0]
         op_def = node_translator.create_op(test_node)
 
-        context = dg.build_op_context(resources={}, op_config={})
+        context = dg.build_op_context(resources={"io_manager": dg.mem_io_manager}, op_config={})
 
         simple_catalog.save("input_data", 5)
         result = op_def(context, input_data=5)
@@ -151,7 +147,6 @@ class TestMlflowExecution:
             catalog=simple_catalog,
             hook_manager=mocker.Mock(),
             run_id="test_run_no_active",
-            asset_partitions={},
             named_resources=named_resources,
             env="base",
             mlflow_config=SimpleNamespace(ui=SimpleNamespace(host="localhost", port=5000)),
@@ -165,7 +160,9 @@ class TestMlflowExecution:
 
         mocker.patch.dict(sys.modules, {"mlflow": mock_mlflow})
 
-        context = dg.build_op_context(resources={"mlflow": mlflow_resource}, op_config={})
+        context = dg.build_op_context(
+            resources={"mlflow": mlflow_resource, "io_manager": dg.mem_io_manager}, op_config={}
+        )
 
         simple_catalog.save("input_data", 7)
         result = op_def(context, input_data=7)
@@ -184,7 +181,6 @@ class TestMlflowExecution:
             catalog=simple_catalog,
             hook_manager=mocker.Mock(),
             run_id="test_run_active",
-            asset_partitions={},
             named_resources=named_resources,
             env="base",
             mlflow_config=SimpleNamespace(ui=SimpleNamespace(host="localhost", port=5000)),
@@ -205,11 +201,13 @@ class TestMlflowExecution:
         mock_mlflow.get_tracking_uri.return_value = "http://localhost:5000"
 
         expected_url = "http://localhost:5000/#/experiments/exp_123/runs/run_456"
-        mocker.patch("kedro_dagster.nodes.get_mlflow_run_url", return_value=expected_url)
+        mocker.patch("kedro_dagster.utils.get_mlflow_run_url", return_value=expected_url)
 
         mocker.patch.dict(sys.modules, {"mlflow": mock_mlflow})
 
-        context = dg.build_op_context(resources={"mlflow": mlflow_resource}, op_config={})
+        context = dg.build_op_context(
+            resources={"mlflow": mlflow_resource, "io_manager": dg.mem_io_manager}, op_config={}
+        )
         context.instance.add_run_tags = mocker.Mock()
 
         simple_catalog.save("input_data", 3)
@@ -229,26 +227,35 @@ class TestMlflowExecution:
 class TestMlflowMetadata:
     """Tests for MLflow metadata handling in asset materialization."""
 
-    def test_url_metadata_value(self, simple_pipeline, simple_catalog, mocker):
-        """Test that MLflow URL is wrapped in MetadataValue.url for asset materialization."""
+    def test_url_metadata_value(self, mocker):
+        """The op wraps the MLflow URL in MetadataValue.url on the event of a DagsterNothingDataset output.
+
+        Outputs with a Kedro IO manager record their events in the IO manager, which
+        attaches the same metadata (see `tests/test_catalog.py`).
+        """
+        from kedro_dagster.constants import NOTHING_OUTPUT
+        from kedro_dagster.datasets import DagsterNothingDataset
+
         mocker.patch("kedro_dagster.nodes._get_node_group_name", return_value="test_pipeline")
+        marker_pipeline = Pipeline([
+            node(func=lambda x: NOTHING_OUTPUT, inputs="input_data", outputs="done", name="mark")
+        ])
+        marker_catalog = DataCatalog(datasets={"input_data": MemoryDataset(), "done": DagsterNothingDataset()})
 
         mlflow_resource = mocker.Mock()
         named_resources = {"mlflow": dg.ResourceDefinition.hardcoded_resource(mlflow_resource)}
 
         node_translator = NodeTranslator(
-            pipelines=[simple_pipeline],
-            catalog=simple_catalog,
+            pipelines=[marker_pipeline],
+            catalog=marker_catalog,
             hook_manager=mocker.Mock(),
             run_id="test_run_metadata",
-            asset_partitions={},
             named_resources=named_resources,
             env="base",
             mlflow_config=SimpleNamespace(ui=SimpleNamespace(host="localhost", port=5000)),
         )
 
-        test_node = simple_pipeline.nodes[0]
-        op_def = node_translator.create_op(test_node)
+        op_def = node_translator.create_op(marker_pipeline.nodes[0])
 
         mock_run_info = mocker.Mock()
         mock_run_info.experiment_id = "exp_999"
@@ -262,24 +269,23 @@ class TestMlflowMetadata:
         mock_mlflow.get_tracking_uri.return_value = "https://mlflow.example.com"
 
         expected_url = "https://mlflow.example.com/#/experiments/exp_999/runs/run_888"
-        mocker.patch("kedro_dagster.nodes.get_mlflow_run_url", return_value=expected_url)
+        mocker.patch("kedro_dagster.utils.get_mlflow_run_url", return_value=expected_url)
 
         mocker.patch.dict(sys.modules, {"mlflow": mock_mlflow})
 
-        context = dg.build_op_context(resources={"mlflow": mlflow_resource}, op_config={})
+        context = dg.build_op_context(
+            resources={"mlflow": mlflow_resource, "io_manager": dg.mem_io_manager}, op_config={}
+        )
         context.instance.add_run_tags = mocker.Mock()
 
         logged_events = []
         context.log_event = logged_events.append
 
-        simple_catalog.save("input_data", 4)
-        result = op_def(context, input_data=4)
+        op_def(context, input_data=4)
 
-        assert result == 8
-
-        assert len(logged_events) > 0
-        materialization = logged_events[0]
+        (materialization,) = logged_events
         assert isinstance(materialization, dg.AssetMaterialization)
+        assert materialization.asset_key == dg.AssetKey(["base", "done"])
 
         assert materialization.metadata is not None
         assert "mlflow_experiment_id" in materialization.metadata

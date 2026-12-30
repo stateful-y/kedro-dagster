@@ -1,0 +1,4 @@
+jobs:
+  revenue:
+    pipeline:
+      pipeline_name: __default__

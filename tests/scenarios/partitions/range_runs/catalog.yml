@@ -1,0 +1,72 @@
+raw_sales:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/01_raw/sales/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.DailyPartitionsDefinition
+    start_date: "2024-01-01"
+
+clean_sales:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/02_intermediate/sales/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.DailyPartitionsDefinition
+    start_date: "2024-01-01"
+
+load_report:
+  type: pandas.CSVDataset
+  filepath: data/08_reporting/load_report.csv
+  metadata:
+    run_scoped: true
+
+sales_loaded:
+  type: kedro_dagster.DagsterNothingDataset
+
+scored_sales:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/07_model_output/scored/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.DailyPartitionsDefinition
+    start_date: "2024-01-01"
+
+audited_sales:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/08_reporting/audited/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.DailyPartitionsDefinition
+    start_date: "2024-01-01"
+
+sales_summary:
+  type: pandas.CSVDataset
+  filepath: data/08_reporting/sales_summary.csv
+
+raw_regions:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/01_raw/regions/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.StaticPartitionsDefinition
+    partition_keys: [eu, us]
+
+clean_regions:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/02_intermediate/regions/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.StaticPartitionsDefinition
+    partition_keys: [eu, us]

@@ -82,16 +82,10 @@ class TestSpaceflightsQuickstart:
 
         asset_keys = set(location.named_assets.keys())
 
-        assert "companies" in asset_keys
-        assert "shuttles" in asset_keys
-        assert "reviews" in asset_keys
-
-        assert "preprocess_companies_node" in asset_keys
-        assert "preprocess_shuttles_node" in asset_keys
-        assert "create_model_input_table_node" in asset_keys
-
-        assert "split_data_node" in asset_keys
-        assert "train_model_node" in asset_keys
+        # In-memory pipeline inputs are not assets. Each node is a set of one, whose graph-backed
+        # asset is named after it, except the nodes linked by in-memory datasets.
+        assert "companies" not in asset_keys
+        assert {"preprocess_companies_node_set", "preprocess_shuttles_node_set"} <= asset_keys
 
     @pytest.mark.parametrize("env", ["base", "local"])
     def test_parallel_data_processing_job_nodes(self, env, request):

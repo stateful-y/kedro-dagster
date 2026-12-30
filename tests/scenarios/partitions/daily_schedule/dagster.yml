@@ -1,0 +1,11 @@
+schedules:
+  after_each_day:
+    # No `cron_schedule`: the schedule follows the daily definition. Each run
+    # starts at 02:00 and processes the day that just ended.
+    hour_of_day: 2
+
+jobs:
+  clean_sales:
+    pipeline:
+      pipeline_name: __default__
+    schedule: after_each_day

@@ -1,5 +1,6 @@
 # mypy: ignore-errors
 
+import traceback
 
 import pytest
 from hypothesis import given, settings
@@ -19,7 +20,9 @@ from kedro_dagster.config import (
     KedroDagsterConfig,
     LoggerOptions,
     MultiprocessExecutorOptions,
+    PartitionParamsOptions,
     PipelineOptions,
+    RangeRunsOptions,
     ScheduleOptions,
 )
 
@@ -617,3 +620,153 @@ class TestKedroDagsterConfigHypothesis:
         dumped = instance.model_dump()
         restored = KedroDagsterConfig.model_validate(dumped)
         assert restored == instance
+
+
+class TestPartitionParams:
+    """Task 6.1: the names of the partition parameters, one set for the project."""
+
+    def test_default_names(self):
+        assert KedroDagsterConfig().partition_params is None
+        assert PartitionParamsOptions().names == ("partition_key", "partition_start", "partition_end")
+
+    def test_renamed_key(self):
+        config = KedroDagsterConfig(partition_params={"key": "run_date"})
+        assert config.partition_params.names == ("run_date", "partition_start", "partition_end")
+
+    @pytest.mark.parametrize(
+        ("partition_params", "message"),
+        [
+            ({"key": "partition_start"}, "partition_params.key and partition_params.start are both 'partition_start'"),
+            ({"key": "partition_end"}, "partition_params.key and partition_params.end are both 'partition_end'"),
+            ({"start": "partition_end"}, "partition_params.start and partition_params.end are both 'partition_end'"),
+        ],
+    )
+    def test_two_equal_names_are_rejected(self, partition_params, message):
+        with pytest.raises(ValidationError) as excinfo:
+            KedroDagsterConfig(partition_params=partition_params)
+        assert message in str(excinfo.value)
+
+    @pytest.mark.parametrize("field", ["key", "start", "end"])
+    def test_empty_name_is_rejected(self, field):
+        with pytest.raises(ValidationError) as excinfo:
+            KedroDagsterConfig(partition_params={field: ""})
+        assert f"partition_params.{field}" in str(excinfo.value)
+
+    def test_misspelled_field_is_rejected(self):
+        with pytest.raises(ValidationError) as excinfo:
+            KedroDagsterConfig(partition_params={"kye": "run_date"})
+        assert "kye" in str(excinfo.value)
+
+    def test_job_entry_has_no_partition_params(self):
+        with pytest.raises(ValidationError) as excinfo:
+            JobOptions(pipeline={"pipeline_name": "__default__"}, partition_params={"key": "run_date"})
+        assert "partition_params" in str(excinfo.value)
+
+
+class TestRangeRuns:
+    """Task 11.1: the `range_runs` block of `dagster.yml`."""
+
+    def test_no_block(self):
+        assert KedroDagsterConfig().range_runs is None
+        assert RangeRunsOptions() == RangeRunsOptions(max_keys_per_run=31, nodes={})
+
+    def test_project_default_and_node_value(self):
+        config = KedroDagsterConfig(
+            range_runs={"max_keys_per_run": 14, "nodes": {"eu.load_sales": {"max_keys_per_run": 60}}}
+        )
+        assert config.range_runs.max_keys_per_run == 14
+        assert config.range_runs.nodes["eu.load_sales"].max_keys_per_run == 60
+
+    @pytest.mark.parametrize(
+        ("block", "location"),
+        [
+            ({"max_keys_per_run": 0}, "range_runs.max_keys_per_run"),
+            ({"max_keys_per_run": "7"}, "range_runs.max_keys_per_run"),
+            ({"nodes": {"load_sales": {"max_keys_per_run": -1}}}, "range_runs.nodes.load_sales.max_keys_per_run"),
+        ],
+        ids=["zero", "string", "negative-node-value"],
+    )
+    def test_value_that_is_not_a_positive_integer_is_rejected(self, block, location):
+        with pytest.raises(ValidationError) as excinfo:
+            KedroDagsterConfig(range_runs=block)
+        assert location in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        ("block", "location"),
+        [
+            ({"max_key_per_run": 7}, "range_runs.max_key_per_run"),
+            ({"nodes": {"load_sales": {"max_key_per_run": 7}}}, "range_runs.nodes.load_sales.max_key_per_run"),
+        ],
+        ids=["block", "node-entry"],
+    )
+    def test_misspelled_field_is_rejected(self, block, location):
+        with pytest.raises(ValidationError) as excinfo:
+            KedroDagsterConfig(range_runs=block)
+        assert location in str(excinfo.value)
+
+
+class TestScheduleOffsets:
+    """Task 8.1: the cron expression is optional, and the offset fields are checked by name."""
+
+    def test_offset_fields_without_cron(self):
+        schedule = ScheduleOptions(hour_of_day=2, minute_of_hour=30)
+        assert schedule.cron_schedule is None
+        assert (schedule.minute_of_hour, schedule.hour_of_day, schedule.day_of_week, schedule.day_of_month) == (
+            30,
+            2,
+            None,
+            None,
+        )
+
+    def test_misspelled_offset_field_is_rejected(self):
+        with pytest.raises(ValidationError) as excinfo:
+            KedroDagsterConfig.model_validate({"schedules": {"nightly": {"hour_of_dy": 2}}})
+        assert "hour_of_dy" in str(excinfo.value)
+
+    @pytest.mark.parametrize("day", [1, 28])
+    def test_day_of_month_that_every_month_has(self, day):
+        assert ScheduleOptions(day_of_month=day).day_of_month == day
+
+    @pytest.mark.parametrize("day", [0, 29, 31])
+    def test_day_of_month_outside_1_to_28_is_rejected(self, day):
+        with pytest.raises(ValidationError) as excinfo:
+            KedroDagsterConfig.model_validate({"schedules": {"closing": {"day_of_month": day}}})
+        assert "schedules.closing.day_of_month" in str(excinfo.value)
+        assert "a day from 1 to 28" in str(excinfo.value)
+
+    def test_day_of_month_of_a_wrong_type_is_rejected(self):
+        with pytest.raises(ValidationError, match="valid integer"):
+            ScheduleOptions(day_of_month="last")
+
+
+class TestErrorsHideRejectedValues:
+    """An error names the field and the reason, and does not repeat the value of a type error or an unknown key."""
+
+    @pytest.mark.parametrize(
+        ("block", "location"),
+        [
+            pytest.param(
+                {"memory_storage": {"base_path": "s3://bucket/tmp", "credentials": {"secret": "s3cr3t"}}},
+                "memory_storage.credentials",
+                id="inline-credentials",
+            ),
+            pytest.param({"memory_storage": {"secret": "s3cr3t"}}, "memory_storage.secret", id="unknown-key"),
+            pytest.param(
+                {"schedules": {"nightly": {"hour_of_day": "s3cr3t"}}}, "schedules.nightly.hour_of_day", id="schedule"
+            ),
+            pytest.param(
+                {"jobs": {"sales": {"pipeline": {}, "schedule": {"hour_of_day": "s3cr3t"}}}},
+                "hour_of_day",
+                id="inline-schedule",
+            ),
+            pytest.param(
+                {"executors": {"docker": {"docker_executor": {"registry": "s3cr3t"}}}}, "registry", id="executor"
+            ),
+        ],
+    )
+    def test_error_text(self, block, location):
+        with pytest.raises(ValidationError) as excinfo:
+            KedroDagsterConfig.model_validate(block)
+        text = "".join(traceback.format_exception(excinfo.value))
+        assert location in text
+        assert "s3cr3t" not in text

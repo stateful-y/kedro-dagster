@@ -1,0 +1,21 @@
+raw_sales:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/01_raw/sales/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.WeeklyPartitionsDefinition
+    start_date: "2024-01-01"
+    timezone: Europe/Paris
+
+clean_sales:
+  type: kedro_dagster.DagsterPartitionedDataset
+  path: data/02_intermediate/sales/
+  filename_suffix: .csv
+  dataset:
+    type: pandas.CSVDataset
+  partition:
+    type: dagster.WeeklyPartitionsDefinition
+    start_date: "2024-01-01"
+    timezone: Europe/Paris

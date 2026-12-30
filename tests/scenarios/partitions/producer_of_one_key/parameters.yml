@@ -1,0 +1,2 @@
+# The value that `kedro run` uses. A Dagster run with a key replaces it with the key.
+partition_key: "2024-01-01"

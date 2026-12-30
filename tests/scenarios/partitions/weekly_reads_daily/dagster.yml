@@ -1,0 +1,4 @@
+jobs:
+  weekly_sales:
+    pipeline:
+      pipeline_name: __default__

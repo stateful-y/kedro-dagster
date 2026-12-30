@@ -100,26 +100,6 @@ class DummyContext:
         self._hook_manager = _HookManager()
 
 
-def _make_pipeline_translator(named_resources: dict | None = None) -> PipelineTranslator:
-    catalog = DataCatalog()
-
-    return PipelineTranslator(
-        dagster_config={},
-        context=DummyContext(catalog),
-        catalog=catalog,
-        project_path="/tmp/project",
-        env="base",
-        run_id="sess",
-        named_assets={},
-        asset_partitions={},
-        named_op_factories={},
-        named_resources=named_resources or {},
-        named_executors={},
-        named_loggers={},
-        enable_mlflow=False,
-    )
-
-
 class TestHooksEndToEnd:
     """Tests for end-to-end Kedro hook invocation through Dagster job execution."""
 
@@ -154,18 +134,17 @@ class TestHooksEndToEnd:
             hook_manager=context._hook_manager,
             env=env,
         )
-        named_io_managers, asset_partitions = catalog_translator.to_dagster()
+        named_io_managers = catalog_translator.to_dagster()
 
         node_translator = NodeTranslator(
             pipelines=[default_pipeline],
             catalog=context.catalog,
             hook_manager=context._hook_manager,
-            asset_partitions=asset_partitions,
             named_resources={**named_io_managers, "io_manager": dg.fs_io_manager},
             env=env,
             run_id=session.session_id,
         )
-        named_op_factories, named_assets = node_translator.to_dagster()
+        named_ops, named_assets = node_translator.to_dagster()
 
         executor_creator = ExecutorCreator(dagster_config=dagster_config)
         named_executors = executor_creator.create_executors()
@@ -180,8 +159,7 @@ class TestHooksEndToEnd:
             project_path=str(project_path),
             env=env,
             named_assets=named_assets,
-            asset_partitions=asset_partitions,
-            named_op_factories=named_op_factories,
+            named_ops=named_ops,
             named_resources={**named_io_managers, "io_manager": dg.fs_io_manager},
             named_executors=named_executors,
             named_loggers=named_loggers,
@@ -190,7 +168,7 @@ class TestHooksEndToEnd:
         )
         jobs = pipeline_translator.to_dagster()
 
-        result = execute_in_process(jobs["default"], pipeline_translator.kedro_jobs)
+        result = execute_in_process(jobs["default"], pipeline_translator.kedro_runs)
         assert result.success
 
         assert hooks.after_catalog_created_calls >= 1
@@ -209,13 +187,8 @@ class TestHooksEndToEnd:
         assert {"output2_ds", "output3_ds", "output4_ds"}.issubset(set(hooks.after_dataset_saved_calls))
 
 
-class TestHooksPipelineTranslator:
-    """Tests for pipeline translator hook-related methods."""
-
-    def test_enumerate_partition_keys_none_returns_empty_list(self):
-        """Enumerating partition keys for None yields an empty list."""
-        t = _make_pipeline_translator()
-        assert t._enumerate_partition_keys(None) == []
+class TestHooksNodeOp:
+    """Tests for the hook-related declarations of node ops."""
 
     def test_node_op_declares_no_hook_output_and_mlflow_requirement(self):
         """Node op declares only the node outputs, and the mlflow resource conditionally."""
@@ -225,7 +198,6 @@ class TestHooksPipelineTranslator:
             catalog=catalog,
             hook_manager=DummyContext(catalog)._hook_manager,
             run_id="sess",
-            asset_partitions={},
             named_resources={},
             env="base",
         )
@@ -235,7 +207,6 @@ class TestHooksPipelineTranslator:
             catalog=catalog,
             hook_manager=DummyContext(catalog)._hook_manager,
             run_id="sess",
-            asset_partitions={},
             named_resources={"mlflow": object()},
             env="base",
         )

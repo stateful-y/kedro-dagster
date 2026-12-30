@@ -180,7 +180,8 @@ if DAGSTER_VERSION >= (1, 10, 6):
         args/options to the underlying 'dg' command via a subprocess. The subprocess
         is executed within a Kedro session context to ensure project settings are
         correctly initialized. We also set a few environment variables so the child
-        process can pick up the Kedro project and environment if needed.
+        process can pick up the Kedro project and environment if needed. The wrapper
+        exits with the exit code of 'dg' when it is not 0.
         """
         # Discover the available dg commands from the official CLI entrypoint factory
         dg_root: click.Group = create_dg_cli()
@@ -209,7 +210,10 @@ if DAGSTER_VERSION >= (1, 10, 6):
                     # Execute the original 'dg' command, forwarding all extra args.
                     # Fixed executable name and a resolved PATH lookup are intentional
                     # for this CLI passthrough; args are the user's own shell input.
-                    subprocess.call(["dg", name, *args], cwd=str(project_path), env=env_vars)  # noqa: S603, S607
+                    returncode = subprocess.call(["dg", name, *args], cwd=str(project_path), env=env_vars)  # noqa: S603, S607
+                    # Exit with the code of 'dg', so a failure is not reported as success.
+                    if returncode != 0:
+                        raise SystemExit(returncode)
 
                 return _callback
 

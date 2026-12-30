@@ -1,0 +1,7 @@
+partition_params:
+  key: run_date
+
+jobs:
+  fetch_sales:
+    pipeline:
+      pipeline_name: __default__

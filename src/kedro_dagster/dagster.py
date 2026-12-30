@@ -17,6 +17,8 @@ from kedro_dagster.config import (
     EXECUTOR_MAP,
     ExecutorOptions,
 )
+from kedro_dagster.config.models import SCHEDULE_OFFSET_FIELDS
+from kedro_dagster.utils import describe_partitions_definition
 
 if TYPE_CHECKING:
     from kedro_dagster.config import KedroDagsterConfig
@@ -208,8 +210,41 @@ class ExecutorCreator:
         return named_executors
 
 
+def _with_metadata(schedule: dg.ScheduleDefinition, metadata: dict[str, Any] | None) -> dg.ScheduleDefinition:
+    """Return a schedule with the metadata of its options.
+
+    ``build_schedule_from_partitioned_job`` drops ``metadata`` for an op job, so it
+    is set on the built schedule.
+    """
+    return schedule.with_attributes(metadata=metadata) if metadata else schedule
+
+
+# Keyed by the name of the `schedule_type` of a time-window definition. A definition that Dagster
+# does not classify, such as one every six hours, has no schedule type and takes no offset field.
+_OFFSETS_BY_SCHEDULE_TYPE: dict[str | None, tuple[str, ...]] = {
+    "HOURLY": ("minute_of_hour",),
+    "DAILY": ("minute_of_hour", "hour_of_day"),
+    "WEEKLY": ("minute_of_hour", "hour_of_day", "day_of_week"),
+    "MONTHLY": ("minute_of_hour", "hour_of_day", "day_of_month"),
+    None: (),
+}
+
+
+def _quote_fields(fields: "tuple[str, ...] | list[str]") -> str:
+    """Join field names in backticks, separated by commas."""
+    return ", ".join(f"`{field}`" for field in fields)
+
+
 class ScheduleCreator:
     """Create Dagster schedule definitions from Kedro configuration.
+
+    The schedule of a job depends on its partition definition. A job with no
+    definition gets a ``ScheduleDefinition`` from its ``cron_schedule``. A job
+    with a time-window definition gets a schedule that follows the definition,
+    with one run per period for the period that just ended, at the time that
+    the offset fields set. A job with a static definition gets a schedule that
+    requests one run per key at each tick of its ``cron_schedule``. A job with
+    a dynamic definition cannot be scheduled.
 
     Parameters
     ----------
@@ -240,6 +275,12 @@ class ScheduleCreator:
         dict[str, ScheduleDefinition]
             Dict of schedule definitions keyed by job name.
 
+        Raises
+        ------
+        ValueError
+            If a job refers to an unknown schedule, or if the fields of a
+            schedule do not fit the partition definition of its job.
+
         See Also
         --------
         `kedro_dagster.config.ScheduleOptions` :
@@ -261,31 +302,129 @@ class ScheduleCreator:
                     LOGGER.debug(f"Creating schedule for job '{job_name}'...")
                     if isinstance(job_config.schedule, str):
                         schedule_name = job_config.schedule
-                        if schedule_name in named_schedule_config:
-                            schedule = dg.ScheduleDefinition(
-                                name=f"{job_name}_{schedule_name}_schedule",
-                                job=self._named_jobs[job_name],
-                                **named_schedule_config[schedule_name],
-                            )
-                        else:
+                        if schedule_name not in named_schedule_config:
                             msg = (
                                 f"Schedule named '{schedule_name}' for job '{job_name}' not found. "
                                 f"Available schedules: {sorted(available_schedule_names)}"
                             )
                             LOGGER.error(msg)
                             raise ValueError(msg)
+                        schedule = self._create_schedule(
+                            name=f"{job_name}_{schedule_name}_schedule",
+                            label=f"Schedule '{schedule_name}' of job '{job_name}'",
+                            job_name=job_name,
+                            options=named_schedule_config[schedule_name],
+                        )
                     else:
-                        # If schedule_config is not a string, create schedule definition using inline config
-                        schedule = dg.ScheduleDefinition(
+                        schedule = self._create_schedule(
                             name=f"{job_name}__schedule",
-                            job=self._named_jobs[job_name],
-                            **job_config.schedule.model_dump(),
+                            label=f"The schedule of job '{job_name}'",
+                            job_name=job_name,
+                            options=job_config.schedule.model_dump(),
                         )
 
                     named_schedules[job_name] = schedule
 
         LOGGER.debug(f"Created {len(named_schedules)} schedule(s)")
         return named_schedules
+
+    def _create_schedule(self, name: str, label: str, job_name: str, options: dict[str, Any]) -> dg.ScheduleDefinition:
+        """Create the schedule of one job, after checking its fields against the job's partition definition.
+
+        Parameters
+        ----------
+        name : str
+            Name of the schedule definition.
+        label : str
+            Start of the error messages, naming the schedule and the job.
+        job_name : str
+            Name of the job in ``dagster.yml``.
+        options : dict[str, Any]
+            Fields of the schedule, as `kedro_dagster.config.ScheduleOptions` dumps them.
+
+        Returns
+        -------
+        ScheduleDefinition
+            Schedule of the job.
+        """
+        job = self._named_jobs[job_name]
+        partitions_def = job.partitions_def
+        offsets = {field: options[field] for field in SCHEDULE_OFFSET_FIELDS if options[field] is not None}
+        common: dict[str, Any] = {"name": name, "description": options["description"]}
+        metadata = options["metadata"]
+
+        if partitions_def is None:
+            if options["cron_schedule"] is None:
+                raise ValueError(
+                    f"{label} has no `cron_schedule`. Job '{job_name}' has no partition definition, so its schedule "
+                    "needs `cron_schedule`."
+                )
+            if offsets:
+                raise ValueError(
+                    f"{label} sets {_quote_fields(list(offsets))}, which only applies to a job with a time-window "
+                    f"partition definition. Job '{job_name}' has no partition definition: set the time of its runs "
+                    "with `cron_schedule`."
+                )
+            return dg.ScheduleDefinition(
+                job=job,
+                cron_schedule=options["cron_schedule"],
+                execution_timezone=options["execution_timezone"],
+                metadata=metadata,
+                **common,
+            )
+
+        described = describe_partitions_definition(partitions_def)
+        if isinstance(partitions_def, dg.TimeWindowPartitionsDefinition):
+            schedule_type = partitions_def.schedule_type
+            allowed = _OFFSETS_BY_SCHEDULE_TYPE[schedule_type.name if schedule_type is not None else None]
+            accepts = f"accepts {_quote_fields(allowed)}" if allowed else "accepts no offset field"
+            if options["cron_schedule"] is not None:
+                raise ValueError(
+                    f"{label} sets `cron_schedule`, but job '{job_name}' runs per key of {described}, and its "
+                    "schedule follows that definition: one run per period, for the period that just ended. Remove "
+                    f"`cron_schedule`. The schedule {accepts} to set the time of the runs."
+                )
+            if options["execution_timezone"] is not None:
+                raise ValueError(
+                    f"{label} sets `execution_timezone`, but job '{job_name}' runs per key of {described}, and its "
+                    "schedule uses the time zone of that definition. Remove `execution_timezone`, or set "
+                    "`timezone` on the partition definition."
+                )
+            rejected = [field for field in offsets if field not in allowed]
+            if rejected:
+                raise ValueError(
+                    f"{label} sets {_quote_fields(rejected)}, which does not apply to job '{job_name}': it runs per "
+                    f"key of {described}, whose schedule {accepts}."
+                )
+            return _with_metadata(dg.build_schedule_from_partitioned_job(job, **offsets, **common), metadata)
+
+        if isinstance(partitions_def, dg.StaticPartitionsDefinition):
+            if options["cron_schedule"] is None:
+                raise ValueError(
+                    f"{label} has no `cron_schedule`. Job '{job_name}' runs per key of {described}, which has no "
+                    "time window, so its schedule needs `cron_schedule`: each tick requests one run per key."
+                )
+            if offsets:
+                raise ValueError(
+                    f"{label} sets {_quote_fields(list(offsets))}, which only applies to a job with a time-window "
+                    f"partition definition. Job '{job_name}' runs per key of {described}: set the time of its runs "
+                    "with `cron_schedule`."
+                )
+            return _with_metadata(
+                dg.build_schedule_from_partitioned_job(
+                    job,
+                    cron_schedule=options["cron_schedule"],
+                    execution_timezone=options["execution_timezone"],
+                    **common,
+                ),
+                metadata,
+            )
+
+        raise ValueError(
+            f"{label} cannot be created: job '{job_name}' runs per key of {described}, whose keys are added while "
+            "the project runs, so a schedule has no fixed keys to request. Remove `schedule` from the job, and "
+            "launch its runs from a sensor or for each new key."
+        )
 
 
 class LoggerCreator:
