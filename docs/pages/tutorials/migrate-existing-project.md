@@ -103,7 +103,7 @@ A project with partitioned nodes declares one job per group of nodes, and a job 
 List all generated Dagster definitions to confirm everything translated correctly:
 
 ```bash
-kedro dagster list-defs
+kedro dagster list defs
 ```
 
 Start the UI and inspect:

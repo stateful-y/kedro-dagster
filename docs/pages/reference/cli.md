@@ -86,14 +86,14 @@ kedro dagster dev --port 3000
 
 ---
 
-## `kedro dagster list-defs`
+## `kedro dagster list defs`
 
-Proxies to `dg list-defs` within the Kedro project context.
+Proxies to `dg list defs` within the Kedro project context.
 
 List Dagster definitions (assets, jobs, schedules, sensors) discovered in the project.
 
 ```text
-kedro dagster list-defs [OPTIONS] [ARGS]...
+kedro dagster list defs [OPTIONS] [ARGS]...
 ```
 
 ### Options
@@ -102,16 +102,16 @@ kedro dagster list-defs [OPTIONS] [ARGS]...
 |--------|-------|-------------|---------|
 | `--env` | `-e` | Kedro configuration environment to use | `local` |
 
-All additional arguments and options are forwarded to the underlying `dg list-defs` command.
+All additional arguments and options are forwarded to the underlying `dg list defs` command.
 
 ### Examples
 
 ```bash
 # List all definitions
-kedro dagster list-defs
+kedro dagster list defs
 
 # List definitions for a specific environment
-kedro dagster list-defs -e production
+kedro dagster list defs -e production
 ```
 
 ---

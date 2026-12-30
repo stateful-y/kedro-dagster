@@ -144,7 +144,7 @@ The example defines four environments under `conf/<ENV>/`, each with its own `ca
 
 - **`local`**: Development on one machine, with SQLite for Optuna.
 - **`dev`**: Like `local`, with the `model_tuning` pipeline on a Postgres database (see [Optuna hyperparameter tuning](#optuna-hyperparameter-tuning)).
-- **`staging`** and **`prod`**: Production-style configuration, with one job per product and a daily schedule.
+- **`staging`** and **`prod`**: Production-style configuration, with three jobs per product and a daily schedule.
 
 Each job names its executor in `dagster.yml`: `multiprocessing` runs each step in its own process, and `sequential` runs every step in one process. The `data_science` jobs use `sequential` in every environment, for the reason given in [MLflow integration](#mlflow-integration).
 

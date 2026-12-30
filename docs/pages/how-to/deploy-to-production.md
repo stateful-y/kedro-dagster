@@ -92,7 +92,7 @@ Before deploying, confirm that the production configuration translates correctly
 
 ```bash
 # List all definitions with the production environment
-kedro dagster list-defs -e production
+kedro dagster list defs -e production
 
 # Start the UI locally with production config to inspect
 kedro dagster dev -e production
