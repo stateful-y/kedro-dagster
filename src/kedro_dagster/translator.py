@@ -221,8 +221,10 @@ class KedroProjectTranslator:
     def create_partition_plan(self, dagster_config: "BaseModel", defined_pipelines: list["Pipeline"]) -> PartitionPlan:
         """Run the load-time partition step over every registered pipeline.
 
-        Each warning of the step is logged once, whether or not a declared job
-        selects its node.
+        The step starts from the translated pipelines and adds each other registered
+        pipeline in registry order. A pipeline that Kedro cannot add, because two nodes
+        would write the same dataset or share a name, is left out with a warning. Each
+        warning of the step is logged once, whether or not a declared job selects its node.
 
         Parameters
         ----------
@@ -243,8 +245,19 @@ class KedroProjectTranslator:
         """
         from kedro.framework.project import pipelines
         from kedro.pipeline import Pipeline
+        from kedro.pipeline.pipeline import CircularDependencyError, OutputNotUniqueError
 
-        registered = sum(pipelines.values(), start=Pipeline([]))
+        registered = sum(defined_pipelines, start=Pipeline([]))
+        for name, pipeline in pipelines.items():
+            try:
+                registered += pipeline
+            except (OutputNotUniqueError, CircularDependencyError, ValueError) as error:
+                LOGGER.warning(
+                    "Registered pipeline '%s' is left out of the partition grouping, "
+                    "because Kedro cannot add it to the other pipelines: %s",
+                    name,
+                    error,
+                )
         translated = {node.name for pipeline in defined_pipelines for node in pipeline.nodes}
         partition_params = dagster_config.partition_params or PartitionParamsOptions()
         range_runs = dagster_config.range_runs or RangeRunsOptions()

@@ -423,7 +423,7 @@ def group_nodes(
             "`partition_params` in dagster.yml to remove this warning."
         )
         for name in node_names
-        if declares[name] and groups[name] is None
+        if declares[name] and groups[name] is None and name not in errors
     }
     return NodeGrouping(groups=groups, linked_sets=linked_sets, warnings=warnings)
 
@@ -742,9 +742,10 @@ def partition_param_values(
     Returns
     -------
     dict[str, str]
-        Value by parameter name. The key parameter gets the key of a run of one key. The
-        start and end parameters get the bounds of the run's time window, in ISO 8601
-        format, for a time-window definition. Empty for a run with no key.
+        Value by parameter name. The key parameter gets the key of a run with a partition
+        key. A range run leaves it out, also when its range holds one key, so the node gets
+        its Kedro value. The start and end parameters get the bounds of the run's time
+        window, in ISO 8601 format, for a time-window definition. Empty for a run with no key.
     """
     key_param, start_param, end_param = partition_params
     if partitions_def is None or not (context.has_partition_key or context.has_partition_key_range):
@@ -1079,8 +1080,9 @@ class _PlanBuilder:
             f"Job '{job_name}' cannot run with one partition key:\n"
             + "\n".join(lines)
             + "\nPut each group in its own job, for example with `to_outputs` and `from_inputs`, or `node_names`.\n"
-            "A node runs per key when it writes a partitioned dataset and reads one or declares "
-            f"`params:{self.key_param}`, or when it reads one and declares `params:{self.key_param}`."
+            "A node runs per key when it writes a partitioned dataset and reads one or declares a partition "
+            "parameter, or when it reads one and declares a partition parameter "
+            f"({', '.join(f'`params:{name}`' for name in self.partition_params)})."
         )
 
     def merged_sets(self) -> list[tuple[frozenset[str], dg.PartitionsDefinition | None]]:
@@ -1400,7 +1402,8 @@ def plan_partitions(
     Parameters
     ----------
     pipeline : Pipeline
-        Sum of every registered Kedro pipeline.
+        Sum of the translated pipelines and of every other registered pipeline
+        that Kedro can add to them.
     catalog : CatalogProtocol
         Kedro catalog.
     jobs : dict[str, Pipeline]

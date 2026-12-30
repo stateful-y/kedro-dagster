@@ -428,6 +428,25 @@ class TestPipelinesThatAreNotTranslated:
         )
         assert _load(options, translate_all=False).named_jobs["sales"].partitions_def is None
 
+    @pytest.mark.parametrize(
+        ("case", "legacy_nodes", "named"),
+        [
+            ("same-output", '[node(identity, "raw", "summary", name="summarize_legacy")]', "'summary'"),
+            ("same-node-name", '[node(identity, "raw", "legacy_out", name="summarize")]', "summarize"),
+        ],
+    )
+    def test_conflicting_pipeline_is_left_out(self, project_scenario_factory, mocker, case, legacy_nodes, named):
+        """Kedro cannot add `legacy` to `sales`, so the grouping leaves it out with a warning."""
+        options = _sales_project(
+            project_scenario_factory, f"not-translated-{case}", self.CATALOG, SALES_JOB, legacy_nodes=legacy_nodes
+        )
+        warning = mocker.spy(translator_module.LOGGER, "warning")
+        assert "sales" in _load(options).named_jobs
+        calls = [call.args for call in warning.call_args_list if "left out" in call.args[0]]
+        assert len(calls) == 1
+        assert calls[0][1] == "legacy"
+        assert named in str(calls[0][2])
+
 
 @pytest.mark.parametrize(
     ("case", "summary", "texts"),
@@ -1070,29 +1089,11 @@ def register_pipelines():
 """
 
 
-@pytest.mark.parametrize(
-    ("folder", "registry", "written", "key", "folder_of_output", "texts"),
-    [
-        (
-            "weekly_reads_daily",
-            None,
-            ("data/02_intermediate/sales", [f"2024-01-{day:02d}" for day in range(7, 12)]),
-            "2024-01-07",
-            "data/03_primary/weekly_sales",
-            ("'clean_sales'", "2 of them are missing", "'2024-01-12'", "'2024-01-13'"),
-        ),
-    ],
-    ids=["incomplete-week"],
-)
-def test_failing_keyed_asset_run_writes_nothing(
-    project_scenario_factory, defs_writer, instance, folder, registry, written, key, folder_of_output, texts
-):
+def test_failing_keyed_asset_run_writes_nothing(project_scenario_factory, defs_writer, instance):
     """Task 9.6: the scenario of task 4.5 fails in an asset run as in a job run."""
-    options = _scenario_options(folder)
-    if registry is not None:
-        options.pipeline_registry_py = registry
-    path = project_scenario_factory(options, project_name=f"asset-run-fails-{folder}".replace("_", "-")).project_path
-    _write_partitions(path, *written)
+    options = _scenario_options("weekly_reads_daily")
+    path = project_scenario_factory(options, project_name="asset-run-fails-weekly-reads-daily").project_path
+    _write_partitions(path, "data/02_intermediate/sales", [f"2024-01-{day:02d}" for day in range(7, 12)])
     project = defs_writer(path)
     _, kedro_runs = load_defs(project)
     location = sys.modules[project.defs_file.stem].location
@@ -1103,16 +1104,16 @@ def test_failing_keyed_asset_run_writes_nothing(
         resources=location.named_resources | {"io_manager": dg.fs_io_manager},
         selection=[key for asset in kedro_runs.assets.values() for key in asset.keys],
         instance=instance,
-        partition_key=key,
+        partition_key="2024-01-07",
         raise_on_error=False,
     )
 
     assert not result.success
     failure = next(event for event in result.all_events if event.is_step_failure)
     message = failure.step_failure_data.error.to_string()
-    for text in texts:
+    for text in ("'clean_sales'", "2 of them are missing", "'2024-01-12'", "'2024-01-13'"):
         assert text in message
-    assert _files(path, folder_of_output) == []
+    assert _files(path, "data/03_primary/weekly_sales") == []
     assert result.get_asset_materialization_events() == []
 
 
@@ -1381,6 +1382,16 @@ def register_pipelines():
 class TestPartitionParamsWithNoKey:
     """Task 6.5: in a job with no key, the partition parameters keep their Kedro values."""
 
+    def test_kedro_run_with_a_runtime_parameter(self, project_scenario_factory):
+        """`kedro run --params partition_key=...` gives the value to the node, as for any Kedro parameter."""
+        options = project_scenario_factory(_scenario_options("producer_of_one_key"), project_name="kedro-run-params")
+        bootstrap_project(options.project_path)
+        session = KedroSession.create(
+            project_path=options.project_path, env=options.env, runtime_params={"partition_key": "2024-03-05"}
+        )
+        session.run()
+        assert _files(options.project_path, "data/01_raw/sales") == ["2024-03-05.csv"]
+
     def test_parameters_keep_their_kedro_values_and_the_node_is_reported(self, scenario, mocker):
         options = KedroProjectOptions(
             catalog={"report": {"type": "pandas.CSVDataset", "filepath": "data/08_reporting/report.csv"}},
@@ -1414,6 +1425,19 @@ def register_pipelines():
         warnings = [call.args[0] for call in warning.call_args_list if "partition_params" in call.args[0]]
         assert len(warnings) == 1
         assert "'report'" in warnings[0]
+
+
+RAISING_REGISTRY = """
+from kedro.pipeline import Pipeline, node
+
+
+def clean(raw_sales):
+    raise ValueError("clean failed on purpose")
+
+
+def register_pipelines():
+    return {"__default__": Pipeline([node(clean, "raw_sales", "clean_sales", name="clean")])}
+"""
 
 
 class TestPipelineHookRunParams:
@@ -1500,6 +1524,21 @@ class TestPipelineHookRunParams:
                 "dagster_run_id": result.run_id,
             }.items()
         )
+
+    def test_node_that_raises_in_a_keyed_run(self, project_scenario_factory, defs_writer, instance):
+        """Task 7.2: `on_node_error` fires for a node that raises, and its output is not saved."""
+        options = _scenario_options("per_key_node")
+        options.pipeline_registry_py = RAISING_REGISTRY
+        path = project_scenario_factory(options, project_name="run-params-node-raises").project_path
+        _write_partitions(path, "data/01_raw/sales", [self.KEY])
+        project = defs_writer(path)
+
+        result = execute_job(project, "clean_sales", instance, tags={"dagster/partition": self.KEY})
+
+        assert not result.success
+        node_records = [(record["hook"], record["node"]) for record in hook_records(project) if "node" in record]
+        assert node_records == [("before_node_run", "clean"), ("on_node_error", "clean")]
+        assert _files(path, "data/02_intermediate/sales") == []
 
     def test_run_with_no_key(self, project_scenario_factory, defs_writer, instance):
         project = self._project(project_scenario_factory, defs_writer, "collector")
@@ -1604,6 +1643,45 @@ def test_mlflow_metric_is_an_asset_only_when_no_node_reads_it(
 
     assert (dg.AssetKey([options.env, "sales_total"]) in asset.keys) is is_asset
     assert [op.name for op in asset.node_def.node_defs] == ["clean"]
+
+
+def test_materializing_an_unread_mlflow_metric_runs_its_writer_once(
+    project_scenario_factory, mlflow_tracking, defs_writer, instance
+):
+    """Materializing the metric asset for one key runs `clean` once and logs the metric to MLflow."""
+    import mlflow
+    from mlflow.tracking import MlflowClient
+
+    options = _scenario_options("per_key_node")
+    options.catalog["sales_total"] = {"type": "kedro_mlflow.io.metrics.MlflowMetricDataset", "key": "sales_total"}
+    options.pipeline_registry_py = UNREAD_METRIC_REGISTRY
+    options = project_scenario_factory(options, project_name="metric-asset-materialized")
+    tracking_uri = mlflow_tracking(options)
+    _write_partitions(options.project_path, "data/01_raw/sales", ["2024-01-02"])
+    project = defs_writer(options.project_path, disable_plugins=False)
+    _, kedro_runs = load_defs(project)
+    location = sys.modules[project.defs_file.stem].location
+    metric_key = dg.AssetKey([options.env, "sales_total"])
+
+    try:
+        result = materialize(
+            list(location.named_assets.values()),
+            kedro_runs,
+            resources=location.named_resources,
+            selection=[key for asset in kedro_runs.assets.values() for key in asset.keys],
+            instance=instance,
+            partition_key="2024-01-02",
+        )
+    finally:
+        while mlflow.active_run() is not None:
+            mlflow.end_run()
+
+    assert result.success
+    assert [event.step_key for event in result.all_events if event.is_step_success] == ["clean_set.clean"]
+    assert [event.asset_key for event in result.get_asset_materialization_events()].count(metric_key) == 1
+    (run,) = mlflow_runs(tracking_uri)
+    history = MlflowClient(tracking_uri=tracking_uri).get_metric_history(run.info.run_id, "sales_total")
+    assert [metric.value for metric in history] == [4.0]
 
 
 def _backfill_project(project_scenario_factory, defs_writer, name, mlflow_tracking=None):

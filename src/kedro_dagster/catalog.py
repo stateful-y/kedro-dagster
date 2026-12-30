@@ -1,8 +1,9 @@
 """Translate Kedro catalog datasets into Dagster IO managers.
 
 This module inspects the Kedro catalog to create Dagster IO managers capable of
-loading/saving datasets, while invoking Kedro dataset hooks. It also extracts
-partitioning information for partitioned datasets.
+loading/saving datasets, while invoking Kedro dataset hooks. The IO managers read
+and write partitions according to the load-time partition plan. The module also
+provides `kedro_memory_io_manager`, which passes in-memory values between steps.
 
 See Also
 --------

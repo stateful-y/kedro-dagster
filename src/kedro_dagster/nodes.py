@@ -667,15 +667,15 @@ class NodeTranslator:
         )
         graph_outputs = [dataset for node in nodes for dataset in node.outputs if dataset in plan.persisted]
 
-        def parents(node: "Node") -> set[dg.AssetKey]:
-            """Return the keys of the persisted datasets that a node reads, directly or through datasets of the set."""
-            keys: set[dg.AssetKey] = set()
+        # Keys of the persisted datasets that each node reads, directly or through datasets of the set
+        parents: dict[str, set[dg.AssetKey]] = {}
+        for node in nodes:
+            keys = parents[node.name] = set()
             for dataset in node.inputs:
                 if dataset in plan.persisted:
                     keys.add(get_asset_key_from_dataset_name(dataset, self._env))
                 elif dataset in writers:
-                    keys |= parents(writers[dataset])
-            return keys
+                    keys |= parents[writers[dataset].name]
 
         def compose(**inputs: Any) -> dict[str, Any]:
             """Call the op of each node in order, and map the persisted outputs to the outputs of the graph."""
@@ -735,7 +735,9 @@ class NodeTranslator:
                 format_dataset_name(dataset): get_asset_key_from_dataset_name(dataset, self._env)
                 for dataset in graph_outputs
             },
-            internal_asset_deps={format_dataset_name(dataset): parents(writers[dataset]) for dataset in graph_outputs},
+            internal_asset_deps={
+                format_dataset_name(dataset): parents[writers[dataset].name] for dataset in graph_outputs
+            },
             partitions_def=asset_plan.partitions_def,
             partition_mappings=partition_mappings or None,
             group_names_by_output_name=group_names,

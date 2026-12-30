@@ -171,6 +171,14 @@ class TestOrdinaryPartitionParameter:
         )
         assert grouping.warnings == {}
 
+    def test_no_warning_for_a_rejected_node_that_is_not_checked(self):
+        grouping = _group(
+            [node(_identity, "params:partition_key", ["daily", "weekly"], name="fetch")],
+            _catalog(daily=_partitioned(DAILY), weekly=_partitioned(WEEKLY)),
+            checked_nodes=[],
+        )
+        assert grouping.warnings == {}
+
 
 class TestLinkedNodes:
     def test_in_memory_step_inside_a_per_key_chain(self):
@@ -534,6 +542,11 @@ class TestResolveUpstreamKeys:
     def test_no_default_mapping(self):
         with pytest.raises(ValueError, match="No partition mapping applies"):
             _keys(dg.StaticPartitionsDefinition(["a"]), dg.StaticPartitionsDefinition(["b"]), None, ["a"])
+
+    def test_mapping_that_does_not_fit_the_definitions(self):
+        static = dg.StaticPartitionsDefinition(["a"])
+        with pytest.raises(ValueError, match="TimeWindowPartitionMapping does not apply from static 'a'"):
+            _keys(static, static, dg.TimeWindowPartitionMapping(), ["a"])
 
 
 STATIC_AB = {"type": "StaticPartitionsDefinition", "partition_keys": ["a", "b"]}
